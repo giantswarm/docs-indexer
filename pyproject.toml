@@ -18,7 +18,7 @@ dependencies = [
     "six==1.17.0",
     "soupsieve==4.1.2",
     "urllib3==2.8.0",
-    "PyYAML==6.0.3",
+    "PyYAML==6.0.4",
 ]
 
 [tool.uv]
