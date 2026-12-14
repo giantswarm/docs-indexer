@@ -315,6 +315,35 @@ HEADING_TAGS = ["h2", "h3"]
 # repeats across the documentation, so it only dilutes the field.
 STEP_PREFIX_RE = re.compile(r"^step\s+\d+\s*[:.)]\s*", re.IGNORECASE)
 
+# Headings that name a section's role in the page rather than its subject.
+# They repeat across the documentation, so indexing them would make every page
+# carrying one a match for a query about any of them, which is the dilution
+# this field exists to avoid. What such a section is about is in the page title
+# and in the body either way. Compared against the whole heading, lowercased,
+# so a heading that qualifies one of these words is kept.
+GENERIC_HEADINGS = {
+    "background",
+    "conclusion",
+    "example",
+    "examples",
+    "faq",
+    "frequently asked questions",
+    "further reading",
+    "introduction",
+    "more information",
+    "next steps",
+    "notes",
+    "overview",
+    "prerequisites",
+    "references",
+    "related topics",
+    "requirements",
+    "see also",
+    "steps",
+    "summary",
+    "usage",
+}
+
 
 def extract_headings(markdown_text: str) -> list[str]:
     """
@@ -329,11 +358,11 @@ def extract_headings(markdown_text: str) -> list[str]:
     headings: list[str] = []
     for element in soup.find_all(HEADING_TAGS):
         heading = " ".join(element.get_text().split())
-        # A heading that is nothing but its ordinal keeps it, rather than
-        # leaving an empty entry behind.
-        headings.append(STEP_PREFIX_RE.sub("", heading).strip() or heading)
+        heading = STEP_PREFIX_RE.sub("", heading).strip()
+        if heading and heading.lower() not in GENERIC_HEADINGS:
+            headings.append(heading)
 
-    return [heading for heading in headings if heading]
+    return headings
 
 
 def get_front_matter(
