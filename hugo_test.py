@@ -167,8 +167,25 @@ class TestExtractHeadings(unittest.TestCase):
             ["Configure the cluster role identity", "Steps to take"],
         )
 
-    def test_heading_that_is_only_an_ordinal_is_kept(self) -> None:
-        self.assertEqual(extract_headings("## Step 4:\n\nText.\n"), ["Step 4:"])
+    def test_heading_that_is_only_an_ordinal_is_dropped(self) -> None:
+        self.assertEqual(extract_headings("## Step 4:\n\nText.\n"), [])
+
+    def test_generic_headings_are_dropped(self) -> None:
+        md = (
+            "## Introduction\n\nText.\n\n"
+            "## Prerequisites\n\nText.\n\n"
+            "### Create the cluster\n\nText.\n\n"
+            "## Further reading\n\nText.\n"
+        )
+        self.assertEqual(extract_headings(md), ["Create the cluster"])
+
+    def test_generic_heading_match_is_on_the_whole_heading(self) -> None:
+        # a generic word that qualifies something names a subject again
+        md = "## Prerequisites for GitOps\n\nText.\n\n### Overview of CRs\n\nText.\n"
+        self.assertEqual(
+            extract_headings(md),
+            ["Prerequisites for GitOps", "Overview of CRs"],
+        )
 
     def test_hash_in_a_code_block_is_not_a_heading(self) -> None:
         md = "## Real heading\n\n```yaml\n## not a heading\nkey: value\n```\n"
