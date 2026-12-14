@@ -1,3 +1,4 @@
+from bs4 import BeautifulSoup
 from datetime import datetime
 from opensearchpy import OpenSearch
 from markdown import markdown
@@ -280,7 +281,7 @@ def get_pages(root_path: str) -> list[dict[str, Any]]:
     return pages
 
 
-def markdown_to_text(markdown_text: str) -> str:
+def markdown_to_html(markdown_text: str) -> str:
     """expects markdown unicode"""
     # Strip Hugo shortcode tags (e.g. {{< tabs >}}, {{% steps %}}) before
     # conversion so they don't leak into the indexed text. Content wrapped
@@ -295,17 +296,54 @@ def markdown_to_text(markdown_text: str) -> str:
     #   separators (| and ---) don't leak into the indexed text.
     # - 'attr_list' parses explicit heading anchors (e.g. ## Title {#types})
     #   into an id attribute, so the {#...} syntax doesn't leak into the text.
-    html = markdown(markdown_text, extensions=["fenced_code", "tables", "attr_list"])
-    text = html2text(html)
-    return text
+    return markdown(markdown_text, extensions=["fenced_code", "tables", "attr_list"])
+
+
+def markdown_to_text(markdown_text: str) -> str:
+    """expects markdown unicode"""
+    return html2text(markdown_to_html(markdown_text))
+
+
+# The heading levels that get their own field. H1 is left out because HUGO
+# renders the front matter title as the page's H1, and that is already indexed
+# as 'title'. H4 and below are left out because they are mostly parameter and
+# field names, which are worth what the body around them is worth.
+HEADING_TAGS = ["h2", "h3"]
+
+# Matches the ordinal prefix of a heading in a walkthrough, as in
+# "Step 2: Configure ...". It says nothing about what the step does and it
+# repeats across the documentation, so it only dilutes the field.
+STEP_PREFIX_RE = re.compile(r"^step\s+\d+\s*[:.)]\s*", re.IGNORECASE)
+
+
+def extract_headings(markdown_text: str) -> list[str]:
+    """
+    Return the page's section headings, in the order they appear.
+
+    Read from the rendered HTML rather than the Markdown source, so that a '#'
+    inside a fenced code block is not mistaken for a heading, and the explicit
+    anchor syntax ('## Title {#anchor}') has already become an id attribute.
+    """
+    soup = BeautifulSoup(markdown_to_html(markdown_text), features="html.parser")
+
+    headings: list[str] = []
+    for element in soup.find_all(HEADING_TAGS):
+        heading = " ".join(element.get_text().split())
+        # A heading that is nothing but its ordinal keeps it, rather than
+        # leaving an empty entry behind.
+        headings.append(STEP_PREFIX_RE.sub("", heading).strip() or heading)
+
+    return [heading for heading in headings if heading]
 
 
 def get_front_matter(
     source_text: str, path: str
-) -> tuple[dict[str, Any] | None, str | None]:
+) -> tuple[dict[str, Any] | None, str | None, list[str] | None]:
     """
     Tries to find front matter in the beginning of the document and
-    then returns a tuple (frontmatter (dict), text).
+    then returns a tuple (frontmatter (dict), text, headings). The headings
+    are read here because this is where the body is separated from the front
+    matter, which otherwise parses as Markdown of its own.
     """
     data = {"title": ""}
 
@@ -323,17 +361,19 @@ def get_front_matter(
             logging.warning(
                 f"Indexing page {path}: Error parsing front matter. Please check syntax."
             )
-            return (None, None)
+            return (None, None, None)
 
-        text = markdown_to_text(source_text[(front_matter_end + 3) :])
+        body = source_text[(front_matter_end + 3) :]
+        text = markdown_to_text(body)
+        headings = extract_headings(body)
 
         # use description as fall back for body on otherwise empty pages
         if text.strip() == "" and "description" in data:
             text = data["description"]
 
-        return (data, text.strip())
+        return (data, text.strip(), headings)
 
-    return (None, None)
+    return (None, None, None)
 
 
 def index_page(
@@ -361,10 +401,11 @@ def index_page(
 
     data = None
     text = None
+    headings = None
 
     # parse front matter
     try:
-        data, text = get_front_matter(source_text_unicode, path)
+        data, text, headings = get_front_matter(source_text_unicode, path)
     except Exception:
         logging.warning("File in %s cannot be parsed for front matter." % path)
 
@@ -380,6 +421,7 @@ def index_page(
     data["url"] = BASE_URL + uri
     data["breadcrumb"] = breadcrumb
     data["body"] = text
+    data["headings"] = headings or []
 
     relative_path = path[len(root_path + "/") :]
     data["date"] = last_modified.get(relative_path, DEFAULT_DATE.isoformat() + "+00:00")
