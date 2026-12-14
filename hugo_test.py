@@ -66,8 +66,8 @@ class TestFrontMatter(unittest.TestCase):
         self.assertIs(headings, None)
 
     def test_get_front_matter_headings(self) -> None:
-        # the front matter must not reach the heading parser: '---' under a
-        # line is Markdown for a heading of its own
+        # the front matter must not reach the heading parser: a line of '---'
+        # under another line is Markdown for a heading of its own
         _, _, headings = get_front_matter(doc_with_headings, "headingspath")
         self.assertEqual(headings, ["Install the binary", "Verify the installation"])
 
@@ -142,7 +142,9 @@ class TestExtractHeadings(unittest.TestCase):
         self.assertEqual(extract_headings("Just a paragraph.\n"), [])
 
     def test_heading_anchor_stripped(self) -> None:
-        md = "## Resource types {#types}\n\nSome content.\n\n### Flags {#flags}\n\nMore."
+        md = (
+            "## Resource types {#types}\n\nSome content.\n\n### Flags {#flags}\n\nMore."
+        )
         self.assertEqual(extract_headings(md), ["Resource types", "Flags"])
 
     def test_h1_and_deep_headings_left_out(self) -> None:
@@ -177,7 +179,7 @@ class TestExtractHeadings(unittest.TestCase):
         self.assertEqual(extract_headings(md), ["Using kubectl gs with the CLI"])
 
     def test_shortcode_in_a_heading_is_stripped(self) -> None:
-        md = "## Install {{< param \"cli\" >}} locally\n\nText.\n"
+        md = '## Install {{< param "cli" >}} locally\n\nText.\n'
         self.assertEqual(extract_headings(md), ["Install locally"])
 
 
