@@ -10,6 +10,7 @@ import hugo
 from fakes import fake_client
 from hugo import (
     collect_properties_text,
+    extract_headings,
     get_front_matter,
     get_last_modified,
     get_pages,
@@ -35,17 +36,40 @@ you to browse, install and manage the configurations of apps (such as prometheus
 from a single place; the Control Plane.
 """
 
+doc_with_headings = """---
+title: Install the CLI
+---
+
+Intro text.
+
+## Step 1: Install the binary {#install}
+
+Do this.
+
+### Verify the installation
+
+Check it.
+"""
+
 
 class TestFrontMatter(unittest.TestCase):
     def test_get_front_matter_yaml(self) -> None:
-        data, text = get_front_matter(doc_with_yaml_front_matter, "yamlpath")
+        data, text, headings = get_front_matter(doc_with_yaml_front_matter, "yamlpath")
         assert data is not None
         self.assertEqual(data["title"], "Node Pools")
         self.assertEqual(text, "This is the YAML example's text")
+        self.assertEqual(headings, [])
 
     def test_get_front_matter_none(self) -> None:
-        data, text = get_front_matter(doc_without_front_matter, "nonepath")
+        data, text, headings = get_front_matter(doc_without_front_matter, "nonepath")
         self.assertIs(data, None)
+        self.assertIs(headings, None)
+
+    def test_get_front_matter_headings(self) -> None:
+        # the front matter must not reach the heading parser: a line of '---'
+        # under another line is Markdown for a heading of its own
+        _, _, headings = get_front_matter(doc_with_headings, "headingspath")
+        self.assertEqual(headings, ["Install the binary", "Verify the installation"])
 
 
 class TestMarkdownToText(unittest.TestCase):
@@ -99,6 +123,81 @@ class TestMarkdownToText(unittest.TestCase):
         self.assertNotIn("steps", text)
         self.assertIn("Pull the image.", text)
         self.assertIn("Do the thing.", text)
+
+
+class TestExtractHeadings(unittest.TestCase):
+    def test_h2_and_h3_in_document_order(self) -> None:
+        md = (
+            "Intro.\n\n"
+            "## Install the CLI\n\nText.\n\n"
+            "### Verify the installation\n\nMore.\n\n"
+            "## Uninstall\n\nEnd.\n"
+        )
+        self.assertEqual(
+            extract_headings(md),
+            ["Install the CLI", "Verify the installation", "Uninstall"],
+        )
+
+    def test_page_without_headings(self) -> None:
+        self.assertEqual(extract_headings("Just a paragraph.\n"), [])
+
+    def test_heading_anchor_stripped(self) -> None:
+        md = (
+            "## Resource types {#types}\n\nSome content.\n\n### Flags {#flags}\n\nMore."
+        )
+        self.assertEqual(extract_headings(md), ["Resource types", "Flags"])
+
+    def test_h1_and_deep_headings_left_out(self) -> None:
+        # the H1 repeats the page title, which is indexed as 'title'; H4 and
+        # below are mostly parameter names
+        md = (
+            "# Page title\n\nIntro.\n\n"
+            "## Section\n\nText.\n\n"
+            "#### replicas\n\nA field.\n"
+        )
+        self.assertEqual(extract_headings(md), ["Section"])
+
+    def test_step_prefix_dropped(self) -> None:
+        md = (
+            "## Step 2: Configure the cluster role identity {#crid}\n\nText.\n\n"
+            "## Steps to take\n\nMore.\n"
+        )
+        self.assertEqual(
+            extract_headings(md),
+            ["Configure the cluster role identity", "Steps to take"],
+        )
+
+    def test_heading_that_is_only_an_ordinal_is_dropped(self) -> None:
+        self.assertEqual(extract_headings("## Step 4:\n\nText.\n"), [])
+
+    def test_generic_headings_are_dropped(self) -> None:
+        md = (
+            "## Introduction\n\nText.\n\n"
+            "## Prerequisites\n\nText.\n\n"
+            "### Create the cluster\n\nText.\n\n"
+            "## Further reading\n\nText.\n"
+        )
+        self.assertEqual(extract_headings(md), ["Create the cluster"])
+
+    def test_generic_heading_match_is_on_the_whole_heading(self) -> None:
+        # a generic word that qualifies something names a subject again
+        md = "## Prerequisites for GitOps\n\nText.\n\n### Overview of CRs\n\nText.\n"
+        self.assertEqual(
+            extract_headings(md),
+            ["Prerequisites for GitOps", "Overview of CRs"],
+        )
+
+    def test_hash_in_a_code_block_is_not_a_heading(self) -> None:
+        md = "## Real heading\n\n```yaml\n## not a heading\nkey: value\n```\n"
+        self.assertEqual(extract_headings(md), ["Real heading"])
+
+    def test_inline_markup_is_flattened(self) -> None:
+        md = "## Using `kubectl gs` with [the CLI](https://example.com)\n\nText.\n"
+        self.assertEqual(extract_headings(md), ["Using kubectl gs with the CLI"])
+
+    def test_shortcode_in_a_heading_is_stripped(self) -> None:
+        md = '## Install {{< param "cli" >}} locally\n\nText.\n'
+        self.assertEqual(extract_headings(md), ["Install locally"])
 
 
 class TestGetPages(unittest.TestCase):
