@@ -28,6 +28,9 @@ class FakeIndices:
         # which is the ordinary case; pass created to make one look in flight.
         old = datetime.now(timezone.utc) - timedelta(days=1)
         self.created = {i: (created or {}).get(i, old) for i in self.indices}
+        # The body each index was created with, so a test can assert on the
+        # settings and mappings a run applied.
+        self.created_bodies: dict[str, dict[str, Any]] = {}
 
     def exists(self, index: str) -> bool:
         return index in self.indices
@@ -37,6 +40,7 @@ class FakeIndices:
             raise AssertionError(f"index {index} already exists")
         self.indices.add(index)
         self.created[index] = datetime.now(timezone.utc)
+        self.created_bodies[index] = body or {}
 
     def get(self, index: str, ignore_unavailable: bool = False) -> dict[str, Any]:
         prefix = index.rstrip("*")
@@ -114,13 +118,19 @@ class FakeOpenSearch:
         indices: list[str] | None = None,
         aliases: dict[str, list[str]] | None = None,
         created: dict[str, datetime] | None = None,
+        index_error: Exception | None = None,
     ) -> None:
         self.indices = FakeIndices(indices, aliases, created)
         self.documents: dict[str, dict[str, Any]] = {}
+        # Raised by every index() call, standing in for an engine that is not
+        # answering. A run must fail rather than publish what it got so far.
+        self.index_error = index_error
 
     def index(self, index: str, id: str, body: dict[str, Any]) -> None:
         if index not in self.indices.indices:
             raise AssertionError(f"indexing into missing index {index}")
+        if self.index_error is not None:
+            raise self.index_error
         self.documents[f"{index}/{id}"] = body
 
 
@@ -128,6 +138,7 @@ def fake_client(
     indices: list[str] | None = None,
     aliases: dict[str, list[str]] | None = None,
     created: dict[str, datetime] | None = None,
+    index_error: Exception | None = None,
 ) -> tuple[OpenSearch, FakeIndices]:
-    fake = FakeOpenSearch(indices, aliases, created)
+    fake = FakeOpenSearch(indices, aliases, created, index_error)
     return cast(OpenSearch, fake), fake.indices

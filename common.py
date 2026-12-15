@@ -61,6 +61,33 @@ def html2text(html: str) -> str:
     return "".join(parser.find_all(string=True))
 
 
+class PageError(Exception):
+    """
+    One page could not be turned into a record, because of the page itself: a
+    file that cannot be read, front matter that does not parse. It affects that
+    page only, so a run skips it and carries on, and one broken document does
+    not keep every other page out of search.
+
+    Every other failure, such as an OpenSearch write that fails or a connection
+    that drops, says nothing about one page. The index cannot be trusted after
+    it, so the run fails before it moves the alias.
+    """
+
+
+# Skipping a page is normal. Skipping a large share of them is not: whatever is
+# wrong is systemic, and publishing an index that is missing that much content
+# is worse than leaving the previous one in service until someone looks.
+MAX_SKIPPED_SHARE = 0.1
+
+
+def too_many_skipped(skipped: int, total: int) -> bool:
+    """
+    Report whether a run skipped more of the pages it found than the ceiling
+    allows. A run that found nothing skipped nothing.
+    """
+    return skipped > total * MAX_SKIPPED_SHARE
+
+
 # An index carries no alias until the very last step of a run, so "unaliased" on
 # its own cannot tell a leftover from an index a run is still filling. The jobs
 # are capped at 600s (activeDeadlineSeconds), so nothing older than this can
