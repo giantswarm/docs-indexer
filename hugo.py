@@ -25,8 +25,10 @@ from common import html2text
 from common import index_is_complete as _index_is_complete
 from common import index_may_be_in_flight
 from common import index_settings
+from common import PageError
 from common import prune_incomplete_indices as _prune_incomplete_indices
 from common import switch_alias as _switch_alias
+from common import too_many_skipped
 
 OPENSEARCH_ENDPOINT = os.getenv("OPENSEARCH_ENDPOINT")
 REPOSITORY_BRANCH = os.getenv("REPOSITORY_BRANCH", "main")
@@ -373,6 +375,10 @@ def get_front_matter(
     then returns a tuple (frontmatter (dict), text, headings). The headings
     are read here because this is where the body is separated from the front
     matter, which otherwise parses as Markdown of its own.
+
+    Returns (None, None, None) for a page that carries no front matter at all,
+    which Hugo renders all the same. Raises PageError when front matter is
+    there but does not parse.
     """
     data = {"title": ""}
 
@@ -386,11 +392,7 @@ def get_front_matter(
                 source_text[(front_matter_start + 3) : front_matter_end], Loader=Loader
             )
         except Exception as e:
-            logging.error(e)
-            logging.warning(
-                f"Indexing page {path}: Error parsing front matter. Please check syntax."
-            )
-            return (None, None, None)
+            raise PageError(f"front matter of {path} does not parse: {e}") from e
 
         body = source_text[(front_matter_end + 3) :]
         text = markdown_to_text(body)
@@ -423,23 +425,26 @@ def index_page(
     breadcrumb: structured path (list of segments)
     uri:        The URI
     index:      OpenSearch index to write to
+
+    Raises PageError when the page itself cannot be turned into a record. An
+    OpenSearch failure propagates, because it says nothing about this page.
     """
-    # get document body
-    with open(path, "r") as file_handler:
-        source_text_unicode = file_handler.read()
+    try:
+        with open(path, "r") as file_handler:
+            source_text_unicode = file_handler.read()
+    except OSError as e:
+        raise PageError(f"{path} cannot be read: {e}") from e
 
-    data = None
-    text = None
-    headings = None
-
-    # parse front matter
     try:
         data, text, headings = get_front_matter(source_text_unicode, path)
-    except Exception:
-        logging.warning("File in %s cannot be parsed for front matter." % path)
+    except PageError:
+        raise
+    except Exception as e:
+        raise PageError(f"{path} cannot be parsed: {e}") from e
 
     if data is None:
-        logging.warning("File in %s did not provide parseable front matter." % path)
+        # No front matter at all. Hugo renders the page, so it keeps its record
+        # with what the path gives, which is what it had before.
         data = {}
 
     if BASE_URL is None:
@@ -470,11 +475,7 @@ def index_page(
     for i in range(1, len(breadcrumb) + 1):
         data["breadcrumb_%d" % i] = breadcrumb[i - 1]
 
-    # send to OpenSearch
-    try:
-        es.index(index=index, id=uri, body=data)
-    except Exception as e:
-        logging.error(f"Error when indexing page {uri}: {e}")
+    es.index(index=index, id=uri, body=data)
 
 
 def read_crd(path: str) -> Any:
@@ -623,16 +624,38 @@ def run() -> None:
     ensure_index(es, full_index_name)
 
     # index docs pages
+    skipped = 0
     for page in pages:
-        index_page(
-            es,
-            main_path,
-            page["file_path"],
-            page["path"],
-            page["uri"],
-            full_index_name,
-            last_modified,
+        try:
+            index_page(
+                es,
+                main_path,
+                page["file_path"],
+                page["path"],
+                page["uri"],
+                full_index_name,
+                last_modified,
+            )
+        except PageError as e:
+            logging.warning(f"Skipping page {page['uri']}: {e}")
+            skipped += 1
+        except Exception as e:
+            logging.error(f"Indexing page {page['uri']} failed: {e}")
+            logging.error(
+                f"Leaving alias {INDEX_NAME} where it is, so search keeps "
+                "serving the previous index. A later run collects "
+                f"{full_index_name}."
+            )
+            sys.exit(1)
+
+    logging.info(f"Indexed {len(pages) - skipped} pages, skipped {skipped}")
+
+    if too_many_skipped(skipped, len(pages)):
+        logging.error(
+            f"Skipped {skipped} of {len(pages)} pages, more than the ceiling "
+            "allows. Leaving the previous index in service."
         )
+        sys.exit(1)
 
     # mark this index as the complete one and retire its predecessors
     switch_alias(es, full_index_name)
