@@ -7,6 +7,7 @@ from common import (
     html2text,
     prune_incomplete_indices,
     switch_alias,
+    too_many_skipped,
 )
 from fakes import FakeIndices, fake_client
 from opensearchpy import OpenSearch
@@ -168,6 +169,20 @@ class TestSwitchAliasIsAtomic(unittest.TestCase):
         switch_alias(es, "blog", "blog-new")
 
         self.assertEqual(order, ["alias", "delete"])
+
+
+class TestTooManySkipped(unittest.TestCase):
+    def test_a_few_broken_pages_are_tolerated(self) -> None:
+        self.assertFalse(too_many_skipped(10, 1000))
+
+    def test_a_large_share_is_not(self) -> None:
+        self.assertTrue(too_many_skipped(200, 1000))
+
+    def test_a_run_that_found_nothing_skipped_nothing(self) -> None:
+        self.assertFalse(too_many_skipped(0, 0))
+
+    def test_every_page_skipped(self) -> None:
+        self.assertTrue(too_many_skipped(3, 3))
 
 
 if __name__ == "__main__":

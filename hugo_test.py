@@ -4,10 +4,12 @@ import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from typing import Any, cast
 from unittest import mock
 
 import hugo
-from fakes import fake_client
+from common import PageError
+from fakes import FakeOpenSearch, fake_client
 from hugo import (
     collect_properties_text,
     extract_headings,
@@ -16,6 +18,7 @@ from hugo import (
     get_pages,
     markdown_to_text,
 )
+from opensearchpy import OpenSearch
 
 doc_with_yaml_front_matter = """---
 title: Node Pools
@@ -548,6 +551,170 @@ class TestIndexCompletenessRoundTrip(unittest.TestCase):
         hugo.switch_alias(es, "docs-abc")
 
         self.assertTrue(hugo.index_is_complete(es, "docs-abc"))
+
+
+class EngineDown(Exception):
+    """Stands in for an OpenSearch that is not answering."""
+
+
+broken_front_matter = """---
+title: "Node Pools
+weight: [1, 2
+---
+
+Text.
+"""
+
+
+class TestIndexPage(unittest.TestCase):
+    def setUp(self) -> None:
+        self.index = "docs-" + "a" * 40
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.fake = FakeOpenSearch(indices=[self.index])
+        self.es = cast(OpenSearch, self.fake)
+        patcher = mock.patch.object(hugo, "BASE_URL", "https://docs.example.com")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _write(self, source: str) -> str:
+        path = os.path.join(self.dir, "page.md")
+        with open(path, "w") as file_handler:
+            file_handler.write(source)
+        return path
+
+    def _index(self, path: str) -> None:
+        hugo.index_page(
+            self.es, self.dir, path, ["guides"], "/guides/page/", self.index, {}
+        )
+
+    def test_a_page_is_indexed_under_its_uri(self) -> None:
+        self._index(self._write(doc_with_yaml_front_matter))
+
+        document = self.fake.documents[f"{self.index}//guides/page/"]
+        self.assertEqual(document["title"], "Node Pools")
+        self.assertEqual(document["url"], "https://docs.example.com/guides/page/")
+
+    def test_front_matter_that_does_not_parse_is_a_page_error(self) -> None:
+        with self.assertRaises(PageError):
+            self._index(self._write(broken_front_matter))
+
+    def test_a_page_without_front_matter_is_still_indexed(self) -> None:
+        # Hugo renders such a page, and the handbook carries a few. Leaving
+        # them out would count them as skipped and could fail the run.
+        self._index(self._write(doc_without_front_matter))
+
+        document = self.fake.documents[f"{self.index}//guides/page/"]
+        self.assertEqual(document["url"], "https://docs.example.com/guides/page/")
+
+    def test_a_file_that_cannot_be_read_is_a_page_error(self) -> None:
+        with self.assertRaises(PageError):
+            self._index(os.path.join(self.dir, "gone.md"))
+
+    def test_an_opensearch_failure_is_not_a_page_error(self) -> None:
+        # it says nothing about this page, so the run has to hear about it
+        self.fake.index_error = EngineDown("connection refused")
+
+        with self.assertRaises(EngineDown):
+            self._index(self._write(doc_with_yaml_front_matter))
+
+
+class TestRun(unittest.TestCase):
+    """
+    run() against the fake client, with the GitHub API and the clone mocked
+    away. This is where skipping a page and failing a run part company.
+    """
+
+    sha = "a" * 40
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.new = f"docs-{self.sha}"
+        self.live = "docs-" + "b" * 40
+        self.fake = FakeOpenSearch(indices=[self.live], aliases={"docs": [self.live]})
+        self.es = cast(OpenSearch, self.fake)
+
+        for name, value in (
+            ("INDEX_NAME", "docs"),
+            ("TYPE_LABEL", "Documentation"),
+            ("BASE_URL", "https://docs.example.com"),
+            ("OPENSEARCH_ENDPOINT", "http://localhost:9200"),
+        ):
+            patcher = mock.patch.object(hugo, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _page(self, name: str, source: str) -> dict[str, Any]:
+        path = os.path.join(self.dir, f"{name}.md")
+        with open(path, "w") as file_handler:
+            file_handler.write(source)
+        return {"path": ["guides", name], "uri": f"/guides/{name}/", "file_path": path}
+
+    def _pages(self, good: int, broken: int) -> list[dict[str, Any]]:
+        pages = [self._page(f"ok{i}", doc_with_yaml_front_matter) for i in range(good)]
+        pages += [self._page(f"bad{i}", broken_front_matter) for i in range(broken)]
+        return pages
+
+    def _run(self, pages: list[dict[str, Any]]) -> None:
+        with (
+            mock.patch.object(
+                hugo,
+                "make_github_api_request",
+                return_value=(True, {"sha": self.sha}, 200),
+            ),
+            mock.patch.object(hugo, "OpenSearch", return_value=self.es),
+            mock.patch.object(hugo, "clone_repo", return_value=self.sha),
+            mock.patch.object(hugo, "get_last_modified", return_value={}),
+            mock.patch.object(hugo, "get_pages", return_value=pages),
+            mock.patch.object(hugo.time, "sleep"),
+        ):
+            hugo.run()
+
+    def test_successful_run_moves_the_alias(self) -> None:
+        self._run(self._pages(good=2, broken=0))
+
+        self.assertEqual(self.fake.indices.aliases["docs"], [self.new])
+        self.assertIn(self.live, self.fake.indices.deleted)
+        self.assertEqual(len(self.fake.documents), 2)
+
+    def test_a_page_that_cannot_be_read_is_skipped_and_the_alias_moves(self) -> None:
+        self._run(self._pages(good=10, broken=1))
+
+        self.assertEqual(self.fake.indices.aliases["docs"], [self.new])
+        self.assertEqual(len(self.fake.documents), 10)
+
+    def test_too_many_skipped_pages_fail_the_run(self) -> None:
+        with self.assertRaises(SystemExit) as caught:
+            self._run(self._pages(good=1, broken=2))
+
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(self.fake.indices.aliases["docs"], [self.live])
+
+    def test_an_opensearch_failure_leaves_the_alias_where_it_is(self) -> None:
+        self.fake.index_error = EngineDown("connection refused")
+
+        with self.assertRaises(SystemExit) as caught:
+            self._run(self._pages(good=1, broken=0))
+
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(self.fake.indices.aliases["docs"], [self.live])
+
+    def test_a_later_run_recovers_what_a_failed_one_left(self) -> None:
+        self.fake.index_error = EngineDown("connection refused")
+        with self.assertRaises(SystemExit):
+            self._run(self._pages(good=1, broken=0))
+
+        # old enough that no run could still be filling it
+        self.fake.indices.created[self.new] = datetime.now(timezone.utc) - timedelta(
+            days=1
+        )
+        self.fake.index_error = None
+
+        self._run(self._pages(good=1, broken=0))
+
+        self.assertEqual(self.fake.indices.aliases["docs"], [self.new])
+        self.assertEqual(set(self.fake.indices.indices), {self.new})
 
 
 if __name__ == "__main__":

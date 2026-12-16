@@ -1,10 +1,15 @@
 import unittest
 from datetime import datetime, timedelta, timezone
+from typing import cast
 from unittest import mock
 
 import blog
 from blog import full_index_name, parse_date
-from fakes import fake_client
+from fakes import FakeOpenSearch, fake_client
+
+
+class EngineDown(Exception):
+    """Stands in for an OpenSearch that is not answering."""
 
 
 class TestFullIndexName(unittest.TestCase):
@@ -230,6 +235,50 @@ class TestRun(unittest.TestCase):
 
         self.assertEqual(self.indices.aliases["blog"], live)
         self.assertEqual(live, ["blog-2026-09-04-08-51-19"])
+
+    def _broken_post(self, id: str) -> dict:
+        post = self._post(id)
+        del post["postBody"]
+        return post
+
+    def test_a_post_that_cannot_be_parsed_is_skipped(self) -> None:
+        posts = [self._post(str(i)) for i in range(10)] + [self._broken_post("broken")]
+
+        with mock.patch.object(blog, "get_blog_posts", return_value=iter(posts)):
+            blog.run()
+
+        # the alias moved, and the ten posts that parsed are in the new index
+        self.assertNotEqual(self.indices.aliases["blog"], [self.live])
+        self.assertEqual(len(cast(FakeOpenSearch, self.es).documents), 10)
+
+    def test_too_many_skipped_posts_fail_the_run(self) -> None:
+        posts = [self._post("1"), self._broken_post("a"), self._broken_post("b")]
+
+        with mock.patch.object(blog, "get_blog_posts", return_value=iter(posts)):
+            with self.assertRaises(SystemExit) as caught:
+                blog.run()
+
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(self.indices.aliases["blog"], [self.live])
+
+    def test_an_opensearch_failure_leaves_the_alias_where_it_is(self) -> None:
+        es, indices = fake_client(
+            indices=[self.live],
+            aliases={"blog": [self.live]},
+            index_error=EngineDown("connection refused"),
+        )
+
+        with (
+            mock.patch.object(blog, "OpenSearch", return_value=es),
+            mock.patch.object(
+                blog, "get_blog_posts", return_value=iter([self._post("1")])
+            ),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            blog.run()
+
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(indices.aliases["blog"], [self.live])
 
 
 if __name__ == "__main__":

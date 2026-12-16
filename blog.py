@@ -23,8 +23,10 @@ from common import html2text
 from common import index_is_complete
 from common import index_may_be_in_flight
 from common import index_settings
+from common import PageError
 from common import prune_incomplete_indices as _prune_incomplete_indices
 from common import switch_alias
+from common import too_many_skipped
 
 HUBSPOT_ACCESS_TOKEN = os.getenv("HUBSPOT_ACCESS_TOKEN")
 OPENSEARCH_ENDPOINT = os.getenv("OPENSEARCH_ENDPOINT")
@@ -88,23 +90,28 @@ def parse_blog_post(post: dict[str, Any]) -> dict[str, Any]:
     """
     Takes a blog post dict like the hubspot API returns it
     and turn it into a dict that we can index.
-    """
-    body = html2text(post["postBody"])
-    title = html2text(post["htmlTitle"])
 
-    ret = {
-        "id": post["id"],
-        "type": TYPE_LABEL,
-        "breadcrumb": ["blog"],
-        "breadcrumb_1": "blog",
-        "url": post["url"],
-        "uri": post["url"],
-        "date": parse_date(post["created"]),
-        "title": title,
-        "image_uri": post["featuredImage"],
-        "body": body,
-        "text": f"{title}\n\n{body}",
-    }
+    Raises PageError when the post does not carry what a record needs.
+    """
+    try:
+        body = html2text(post["postBody"])
+        title = html2text(post["htmlTitle"])
+
+        ret = {
+            "id": post["id"],
+            "type": TYPE_LABEL,
+            "breadcrumb": ["blog"],
+            "breadcrumb_1": "blog",
+            "url": post["url"],
+            "uri": post["url"],
+            "date": parse_date(post["created"]),
+            "title": title,
+            "image_uri": post["featuredImage"],
+            "body": body,
+            "text": f"{title}\n\n{body}",
+        }
+    except (KeyError, TypeError, ValueError) as e:
+        raise PageError(f"post {post.get('id')} cannot be parsed: {e}") from e
 
     return ret
 
@@ -113,11 +120,7 @@ def index_blog_post(es: OpenSearch, index_name: str, data: dict[str, Any]) -> No
     """
     Write content for one blog post to the index
     """
-    id = data["id"]
-    try:
-        es.index(index=index_name, id=data["id"], body=data)
-    except Exception as e:
-        logging.error(f"Error when indexing post {id}: {e}")
+    es.index(index=index_name, id=data["id"], body=data)
 
 
 def parse_date(datestring: str) -> datetime:
@@ -210,10 +213,32 @@ def run() -> None:
     logging.info("Starting to index hubspot blog")
 
     count = 0
+    skipped = 0
     for post in get_blog_posts():
-        doc = parse_blog_post(post)
-        index_blog_post(es, index_name, doc)
+        try:
+            index_blog_post(es, index_name, parse_blog_post(post))
+        except PageError as e:
+            logging.warning(f"Skipping {e}")
+            skipped += 1
+            continue
+        except Exception as e:
+            logging.error(f"Indexing a blog post failed: {e}")
+            logging.error(
+                f"Leaving alias {INDEX_NAME_PREFIX} where it is, so search "
+                "keeps serving the previous index. A later run collects "
+                f"{index_name}."
+            )
+            sys.exit(1)
         count += 1
+
+    logging.info(f"Indexed {count} blog posts, skipped {skipped}")
+
+    if too_many_skipped(skipped, count + skipped):
+        logging.error(
+            f"Skipped {skipped} of {count + skipped} blog posts, more than the "
+            "ceiling allows. Leaving the previous index in service."
+        )
+        sys.exit(1)
 
     # Set/update index alias
     if count > 0:
