@@ -31,6 +31,11 @@ class FakeIndices:
         # The body each index was created with, so a test can assert on the
         # settings and mappings a run applied.
         self.created_bodies: dict[str, dict[str, Any]] = {}
+        # What each index carries in its mapping's _meta.
+        self.meta: dict[str, dict[str, Any]] = {}
+        # The documents of the client that owns these indices, which it hands
+        # over so that deleting an index drops them the way OpenSearch does.
+        self.documents: dict[str, dict[str, Any]] = {}
 
     def exists(self, index: str) -> bool:
         return index in self.indices
@@ -92,10 +97,24 @@ class FakeIndices:
             if i.startswith(prefix)
         }
 
+    def get_mapping(self, index: str) -> dict[str, Any]:
+        if index not in self.indices:
+            raise NotFoundError(404, "index_not_found_exception", index)
+        return {index: {"mappings": {"_meta": dict(self.meta.get(index, {}))}}}
+
+    def put_mapping(self, index: str, body: dict[str, Any]) -> None:
+        if index not in self.indices:
+            raise NotFoundError(404, "index_not_found_exception", index)
+        # OpenSearch replaces _meta rather than merging into it
+        self.meta[index] = dict(body["_meta"])
+
     def delete(self, index: str) -> None:
         self.indices.discard(index)
         self.created.pop(index, None)
         self.deleted.append(index)
+        self.meta.pop(index, None)
+        for key in [k for k in self.documents if k.startswith(f"{index}/")]:
+            del self.documents[key]
 
     def update_aliases(self, body: dict[str, Any]) -> None:
         for action in body["actions"]:
@@ -122,6 +141,7 @@ class FakeOpenSearch:
     ) -> None:
         self.indices = FakeIndices(indices, aliases, created)
         self.documents: dict[str, dict[str, Any]] = {}
+        self.indices.documents = self.documents
         # Raised by every index() call, standing in for an engine that is not
         # answering. A run must fail rather than publish what it got so far.
         self.index_error = index_error
@@ -132,6 +152,13 @@ class FakeOpenSearch:
         if self.index_error is not None:
             raise self.index_error
         self.documents[f"{index}/{id}"] = body
+
+    def delete(self, index: str, id: str) -> None:
+        if self.index_error is not None:
+            raise self.index_error
+        if f"{index}/{id}" not in self.documents:
+            raise NotFoundError(404, "document_missing_exception", id)
+        del self.documents[f"{index}/{id}"]
 
 
 def fake_client(
