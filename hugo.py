@@ -1,8 +1,10 @@
 from bs4 import BeautifulSoup
 from datetime import datetime
 from opensearchpy import OpenSearch
+from opensearchpy.exceptions import NotFoundError
 from markdown import markdown
-from subprocess import call, check_output, STDOUT
+from subprocess import call, CalledProcessError, check_output, DEVNULL, STDOUT
+import hashlib
 import json
 import logging
 import os
@@ -241,46 +243,117 @@ def get_last_modified(path: str) -> dict[str, datetime]:
     return out
 
 
-def get_pages(root_path: str) -> list[dict[str, Any]]:
+# Directories HUGO renders no pages from. The walk below prunes them, and
+# is_page() applies the same rule to the paths a commit range names.
+PRUNED_DIRS = (".git", "img")
+
+
+def page_record(content_path: str, file_path: str) -> dict[str, Any]:
     """
-    Reads the HUGO content folder structure and returns a list of dicts, one per page.
-    Each page dict has these keys:
+    The record describing one Markdown file under content_path:
 
         path: list of logical uri path elements
         uri: URI of the final rendered page as string
         file_path: physical path of the file, as valid from within this script
 
-    Won't return anything for the home page and other index pages.
+    A page a commit deleted has to carry the uri it was indexed under, and the
+    file itself is gone by then, so the uri is derived from the path alone and
+    both callers go through here.
+    """
+    segments = file_path[len(content_path) + 1 :].split(os.sep)
+    filename = segments.pop()
+
+    if filename not in ("index.md", "_index.md"):
+        # append name of file (without suffix) as last uri segment
+        segments.append(filename[:-3])
+
+    uri = "/" + "/".join(segments) + "/"
+    uri = uri.replace("//", "/")
+
+    # HUGO converts mixed case file and folder names to lowercase
+    return {"path": segments, "uri": uri.lower(), "file_path": file_path}
+
+
+def is_page(content_path: str, file_path: str) -> bool:
+    """
+    Whether get_pages() would return this file, decided from the path alone.
+    """
+    if not file_path.endswith(".md"):
+        return False
+    if not file_path.startswith(content_path + os.sep):
+        return False
+
+    directories = file_path[len(content_path) + 1 :].split(os.sep)[:-1]
+    return not any(directory in PRUNED_DIRS for directory in directories)
+
+
+def get_pages(root_path: str) -> list[dict[str, Any]]:
+    """
+    Reads the HUGO content folder structure and returns a list of records, one
+    per page, as page_record() describes them.
     """
     logging.info("Getting pages from %s" % root_path)
-    num_root_elements = len(root_path.split(os.sep))
     pages = []
     for root, dirs, files in os.walk(root_path):
-        if ".git" in dirs:
-            dirs.remove(".git")
-        if "img" in dirs:
-            dirs.remove("img")
+        for pruned in PRUNED_DIRS:
+            if pruned in dirs:
+                dirs.remove(pruned)
+
         for filename in files:
-            if not filename.endswith(".md"):
-                continue
+            if filename.endswith(".md"):
+                pages.append(page_record(root_path, root + os.sep + filename))
 
-            path = root.split(os.sep)[num_root_elements:]
-            file_path = root + os.sep + filename
-            if filename not in ("index.md", "_index.md"):
-                # append name of file (without suffix) as last uri segment
-                segment = filename[:-3]
-                path.append(segment)
-
-            uri = "/" + "/".join(path) + "/"
-            uri = uri.replace("//", "/")
-
-            # HUGO converts mixed case file and folder names to lowercase
-            uri = uri.lower()
-
-            record = {"path": path, "uri": uri, "file_path": file_path}
-
-            pages.append(record)
     return pages
+
+
+def changed_pages(
+    repo_path: str, content_path: str, old_sha: str, new_sha: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """
+    What one commit range did to the pages, as (changed, removed) records.
+    Changed covers added and modified pages, removed the deleted ones.
+
+    Returns None when git cannot compare the two commits, which is what a
+    rewritten history on the source repository looks like from here. The caller
+    builds the index again from scratch then.
+    """
+    try:
+        diff = check_output(
+            [
+                "git",
+                "-C",
+                repo_path,
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-renames",
+                "--name-status",
+                f"{old_sha}..{new_sha}",
+            ],
+            stderr=DEVNULL,
+            shell=False,
+        ).decode(errors="replace")
+    except CalledProcessError:
+        return None
+
+    changed: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+
+    # A rename reaches this as a delete and an add, because --no-renames keeps
+    # the two apart, and the old uri has to be removed either way.
+    for line in diff.splitlines():
+        status, _, relative = line.partition("\t")
+        file_path = repo_path + os.sep + relative
+        if not is_page(content_path, file_path):
+            continue
+
+        record = page_record(content_path, file_path)
+        if status.startswith("D"):
+            removed.append(record)
+        else:
+            changed.append(record)
+
+    return changed, removed
 
 
 def markdown_to_html(markdown_text: str) -> str:
@@ -536,7 +609,9 @@ def ensure_index(es: OpenSearch, index_name: str) -> None:
     )
 
 
-# Indices this indexer creates are named after the alias plus the commit SHA.
+# Indices this indexer creates are named after the alias plus the commit they
+# were built from. That commit is not what the index is current with, because
+# later runs write changes into it in place. _meta carries the current state.
 INDEX_SUFFIX_PATTERN = r"[0-9a-f]{40}"
 
 
@@ -546,6 +621,184 @@ def prune_incomplete_indices(es: OpenSearch, keep: str) -> None:
 
 def switch_alias(es: OpenSearch, index_name: str) -> None:
     _switch_alias(es, str(INDEX_NAME), index_name)
+
+
+def mapping_fingerprint() -> str:
+    """
+    A digest of the settings and mappings a new index would be created with.
+
+    A run writes into the live index rather than building a new one, and
+    neither settings nor mappings can be changed on an index that exists. An
+    index whose fingerprint differs is therefore built again, which is the only
+    way a schema change reaches search.
+    """
+    canonical = json.dumps(
+        {"settings": index_settings, "mappings": DOCS_INDEX_MAPPING}, sort_keys=True
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+def live_index(es: OpenSearch) -> str | None:
+    """
+    The index the alias points at, or None before the first run finished.
+    """
+    if not es.indices.exists_alias(name=str(INDEX_NAME)):
+        return None
+
+    return next(iter(es.indices.get_alias(name=str(INDEX_NAME))), None)
+
+
+def read_meta(es: OpenSearch, index_name: str) -> dict[str, Any]:
+    mapping: dict[str, Any] = es.indices.get_mapping(index=index_name)
+    meta: dict[str, Any] = mapping[index_name]["mappings"].get("_meta", {})
+    return meta
+
+
+def write_meta(es: OpenSearch, index_name: str, meta: dict[str, Any]) -> None:
+    """
+    Store the index state. The whole object is replaced rather than merged, so
+    the caller passes the one it read, changed.
+    """
+    es.indices.put_mapping(index=index_name, body={"_meta": meta})
+
+
+def indexed_state(es: OpenSearch, index_name: str) -> str | None:
+    """
+    The commit this index is current with, or None when it cannot be brought up
+    to date in place and has to be built again.
+    """
+    meta = read_meta(es, index_name)
+
+    if "mapping_fingerprint" not in meta:
+        logging.info(
+            f"Index {index_name} carries no state, which is what an index "
+            "built before this indexer could update one looks like. It has to "
+            "be built again."
+        )
+        return None
+
+    if meta["mapping_fingerprint"] != mapping_fingerprint():
+        logging.info(
+            f"Index {index_name} was built with different settings or "
+            "mappings, so it has to be built again."
+        )
+        return None
+
+    commit = meta.get("last_indexed_commit")
+    return str(commit) if commit else None
+
+
+def delete_page(es: OpenSearch, index_name: str, uri: str) -> None:
+    """
+    Remove a page's record. A page that was skipped when it was added has no
+    record to remove, which is not a failure.
+    """
+    try:
+        es.delete(index=index_name, id=uri)
+    except NotFoundError:
+        logging.info(f"No record to remove for {uri}")
+
+
+def index_pages(
+    es: OpenSearch,
+    index_name: str,
+    repo_path: str,
+    pages: list[dict[str, Any]],
+    last_modified: dict[str, datetime],
+) -> list[dict[str, Any]]:
+    """
+    Write these pages to the index and return the ones that were skipped. A
+    skipped page is one the indexer could not turn into a record. Any other
+    failure says the index cannot be trusted and is left to the caller.
+    """
+    skipped: list[dict[str, Any]] = []
+
+    for page in pages:
+        try:
+            index_page(
+                es,
+                repo_path,
+                page["file_path"],
+                page["path"],
+                page["uri"],
+                index_name,
+                last_modified,
+            )
+        except PageError as e:
+            logging.warning(f"Skipping page {page['uri']}: {e}")
+            skipped.append(page)
+
+    return skipped
+
+
+def build_index(
+    es: OpenSearch,
+    sha: str,
+    repo_path: str,
+    pages: list[dict[str, Any]],
+    last_modified: dict[str, datetime],
+) -> None:
+    """
+    Build the whole index and put the alias on it. This is what the first run
+    does, and what any later run falls back to when the live index cannot be
+    brought up to date in place.
+    """
+    index_name = f"{INDEX_NAME}-{sha}"
+    check_index(es, index_name)
+    ensure_index(es, index_name)
+
+    skipped = index_pages(es, index_name, repo_path, pages, last_modified)
+    logging.info(f"Indexed {len(pages) - len(skipped)} pages, skipped {len(skipped)}")
+
+    if too_many_skipped(len(skipped), len(pages)):
+        logging.error(
+            f"Skipped {len(skipped)} of {len(pages)} pages, more than the "
+            "ceiling allows. Leaving the previous index in service."
+        )
+        sys.exit(1)
+
+    # The state is written before the alias moves, so an index that search can
+    # reach always says what it holds.
+    write_meta(
+        es,
+        index_name,
+        {"last_indexed_commit": sha, "mapping_fingerprint": mapping_fingerprint()},
+    )
+    switch_alias(es, index_name)
+
+
+def update_index(
+    es: OpenSearch,
+    index_name: str,
+    sha: str,
+    repo_path: str,
+    changed: list[dict[str, Any]],
+    removed: list[dict[str, Any]],
+    last_modified: dict[str, datetime],
+) -> None:
+    """
+    Apply one commit range to the live index. The state only moves once every
+    change landed, so a run that fails applies the same range again.
+
+    No ceiling applies here. It asks what share of the documentation is
+    missing, and a commit range says nothing about that.
+    """
+    skipped = index_pages(es, index_name, repo_path, changed, last_modified)
+
+    # A page the indexer cannot read would otherwise keep the record it had
+    # before, and search would answer with content the page no longer carries.
+    # A rebuild leaves such a page out, so this does too.
+    for page in removed + skipped:
+        delete_page(es, index_name, page["uri"])
+
+    logging.info(
+        f"Wrote {len(changed) - len(skipped)} pages to {index_name} and "
+        f"removed {len(removed) + len(skipped)}"
+    )
+
+    meta = read_meta(es, index_name)
+    meta["last_indexed_commit"] = sha
+    write_meta(es, index_name, meta)
 
 
 def run() -> None:
@@ -581,14 +834,16 @@ def run() -> None:
 
     es = OpenSearch(hosts=[OPENSEARCH_ENDPOINT])
 
-    index_name = f"{INDEX_NAME}-{data['sha']}"
+    # Leftovers of runs that never reached the alias switch. The index a build
+    # would create is kept, so this cannot collect one a build is filling.
+    prune_incomplete_indices(es, keep=f"{INDEX_NAME}-{data['sha']}")
 
-    # Leftovers of earlier commits. The index for this commit is kept, so the
-    # check below stays the only place deciding what to do about it.
-    prune_incomplete_indices(es, keep=index_name)
+    live = live_index(es)
+    last_indexed = indexed_state(es, live) if live is not None else None
 
-    # Check index existence, exit if complete
-    check_index(es, index_name)
+    if last_indexed == data["sha"]:
+        logging.info(f"Index {live} is up to date with {data['sha']}.")
+        return
 
     # repo name from URL
     (reponame, _) = os.path.basename(REPOSITORY_URL).split(".")
@@ -608,54 +863,36 @@ def run() -> None:
 
     last_modified = get_last_modified(main_path)
 
-    # Check again with cloned SHA whether index exist
-    # (just in case we got a different SHA than before)
-    full_index_name = f"{INDEX_NAME}-{cloned_sha}"
-    check_index(es, full_index_name)
-
-    path = main_path
-
-    # get page data
+    content_path = main_path
     if REPOSITORY_SUBFOLDER is not None:
-        path += os.sep + REPOSITORY_SUBFOLDER
-    pages = get_pages(path)
+        content_path += os.sep + REPOSITORY_SUBFOLDER
 
-    # create new index
-    ensure_index(es, full_index_name)
+    # The clone can carry a newer commit than the API reported a moment ago.
+    if last_indexed == cloned_sha:
+        logging.info(f"Index {live} is up to date with {cloned_sha}.")
+        return
 
-    # index docs pages
-    skipped = 0
-    for page in pages:
-        try:
-            index_page(
-                es,
-                main_path,
-                page["file_path"],
-                page["path"],
-                page["uri"],
-                full_index_name,
-                last_modified,
+    try:
+        if live is not None and last_indexed is not None:
+            changes = changed_pages(main_path, content_path, last_indexed, cloned_sha)
+            if changes is not None:
+                changed, removed = changes
+                update_index(
+                    es, live, cloned_sha, main_path, changed, removed, last_modified
+                )
+                return
+
+            logging.warning(
+                f"Cannot read what changed between {last_indexed} and "
+                f"{cloned_sha}, which is what a rewritten history looks like "
+                "from here. Building the index again."
             )
-        except PageError as e:
-            logging.warning(f"Skipping page {page['uri']}: {e}")
-            skipped += 1
-        except Exception as e:
-            logging.error(f"Indexing page {page['uri']} failed: {e}")
-            logging.error(
-                f"Leaving alias {INDEX_NAME} where it is, so search keeps "
-                "serving the previous index. A later run collects "
-                f"{full_index_name}."
-            )
-            sys.exit(1)
 
-    logging.info(f"Indexed {len(pages) - skipped} pages, skipped {skipped}")
-
-    if too_many_skipped(skipped, len(pages)):
+        build_index(es, cloned_sha, main_path, get_pages(content_path), last_modified)
+    except Exception as e:
+        logging.error(f"Indexing failed: {e}")
         logging.error(
-            f"Skipped {skipped} of {len(pages)} pages, more than the ceiling "
-            "allows. Leaving the previous index in service."
+            "Nothing was published: the alias has not moved and the indexed "
+            "state has not advanced, so a later run does this work again."
         )
         sys.exit(1)
-
-    # mark this index as the complete one and retire its predecessors
-    switch_alias(es, full_index_name)
