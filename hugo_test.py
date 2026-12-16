@@ -11,11 +11,13 @@ import hugo
 from common import PageError
 from fakes import FakeOpenSearch, fake_client
 from hugo import (
+    changed_pages,
     collect_properties_text,
     extract_headings,
     get_front_matter,
     get_last_modified,
     get_pages,
+    is_page,
     markdown_to_text,
 )
 from opensearchpy import OpenSearch
@@ -298,20 +300,27 @@ class TestCollectPropertiesText(unittest.TestCase):
         )
 
 
-class TestGetLastModified(unittest.TestCase):
+class GitRepoTestCase(unittest.TestCase):
+    """
+    A real git repository under self.root. Both the last modified dates and the
+    commit range are read with git, so a double would prove nothing.
+    """
+
     # The test repos must not inherit the caller's git config: a global
     # commit.gpgsign=true without a signer would fail every commit.
     GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
     def setUp(self) -> None:
         self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.init_repo()
+
+    def init_repo(self) -> None:
+        """Set self.root up as a repository. Called for you by setUp()."""
         self._git("init", "-q", "-b", "main")
         self._git("config", "user.email", "indexer@example.com")
         self._git("config", "user.name", "Indexer")
         self._git("config", "commit.gpgsign", "false")
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.root, ignore_errors=True)
 
     def _git(self, *args: str, env: dict[str, str] | None = None) -> None:
         subprocess.run(
@@ -321,6 +330,25 @@ class TestGetLastModified(unittest.TestCase):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
+    def _head(self) -> str:
+        head = subprocess.check_output(
+            ["git", "-C", self.root, "rev-parse", "HEAD"],
+            env={**os.environ, **self.GIT_ENV},
+        )
+        return head.decode().strip()
+
+    def _write(self, relative: str, content: str) -> str:
+        """Write content to a path given with '/' separators, under self.root."""
+        path = os.path.join(self.root, *relative.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(content)
+        return path
+
+    def _commit_all(self, message: str = "change") -> None:
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", message)
 
     def _commit(self, date: str, *paths: str) -> None:
         """Write and commit the given paths, with date as the commit date."""
@@ -338,6 +366,8 @@ class TestGetLastModified(unittest.TestCase):
             env={"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
         )
 
+
+class TestGetLastModified(GitRepoTestCase):
     @staticmethod
     def _expected(date: str) -> datetime:
         """The naive local datetime get_last_modified reports for a commit date."""
@@ -715,6 +745,307 @@ class TestRun(unittest.TestCase):
 
         self.assertEqual(self.fake.indices.aliases["docs"], [self.new])
         self.assertEqual(set(self.fake.indices.indices), {self.new})
+
+    def test_a_build_records_the_commit_and_the_mapping(self) -> None:
+        self._run(self._pages(good=1, broken=0))
+
+        meta = self.fake.indices.meta[self.new]
+        self.assertEqual(meta["last_indexed_commit"], self.sha)
+        self.assertEqual(meta["mapping_fingerprint"], hugo.mapping_fingerprint())
+
+
+class TestIsPage(unittest.TestCase):
+    content = os.path.join("repo", "content")
+
+    def test_a_markdown_file_under_the_content_path(self) -> None:
+        self.assertTrue(is_page(self.content, os.path.join(self.content, "a.md")))
+
+    def test_a_file_outside_the_content_path(self) -> None:
+        self.assertFalse(is_page(self.content, os.path.join("repo", "README.md")))
+
+    def test_a_file_that_is_not_markdown(self) -> None:
+        self.assertFalse(is_page(self.content, os.path.join(self.content, "a.txt")))
+
+    def test_a_file_in_a_pruned_directory(self) -> None:
+        self.assertFalse(
+            is_page(self.content, os.path.join(self.content, "img", "a.md"))
+        )
+        self.assertFalse(
+            is_page(self.content, os.path.join(self.content, "deep", "img", "a.md"))
+        )
+
+    def test_a_directory_whose_name_only_begins_with_a_pruned_one(self) -> None:
+        self.assertTrue(
+            is_page(self.content, os.path.join(self.content, "images", "a.md"))
+        )
+
+
+class TestChangedPages(GitRepoTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.content = os.path.join(self.root, "content")
+
+    def _changed(self, old: str) -> tuple[list[str], list[str]]:
+        """The uris a commit range changed and removed, both sorted."""
+        result = changed_pages(self.root, self.content, old, self._head())
+        assert result is not None
+        changed, removed = result
+        return sorted(p["uri"] for p in changed), sorted(p["uri"] for p in removed)
+
+    def test_added_and_modified_pages_are_changed(self) -> None:
+        self._write("content/a.md", "one")
+        self._commit_all()
+        first = self._head()
+
+        self._write("content/a.md", "one, revised")
+        self._write("content/b.md", "two")
+        self._commit_all()
+
+        self.assertEqual(self._changed(first), (["/a/", "/b/"], []))
+
+    def test_a_deleted_page_is_removed(self) -> None:
+        self._write("content/a.md", "one")
+        self._write("content/b.md", "two")
+        self._commit_all()
+        first = self._head()
+
+        os.remove(os.path.join(self.content, "b.md"))
+        self._commit_all()
+
+        self.assertEqual(self._changed(first), ([], ["/b/"]))
+
+    def test_an_index_page_carries_the_uri_of_its_directory(self) -> None:
+        self._write("content/basics/_index.md", "section")
+        self._commit_all()
+        first = self._head()
+
+        os.remove(os.path.join(self.content, "basics", "_index.md"))
+        self._commit_all()
+
+        self.assertEqual(self._changed(first), ([], ["/basics/"]))
+
+    def test_files_that_are_not_pages_are_ignored(self) -> None:
+        self._write("content/a.md", "one")
+        self._commit_all()
+        first = self._head()
+
+        self._write("README.md", "outside the content path")
+        self._write("content/notes.txt", "not markdown")
+        self._write("content/img/diagram.md", "a pruned directory")
+        self._commit_all()
+
+        self.assertEqual(self._changed(first), ([], []))
+
+    def test_a_rename_removes_the_old_uri_and_adds_the_new_one(self) -> None:
+        self._write("content/old.md", "same content either way")
+        self._commit_all()
+        first = self._head()
+
+        os.rename(
+            os.path.join(self.content, "old.md"),
+            os.path.join(self.content, "new.md"),
+        )
+        self._commit_all()
+
+        self.assertEqual(self._changed(first), (["/new/"], ["/old/"]))
+
+    def test_a_commit_that_is_not_there_cannot_be_compared(self) -> None:
+        # what a rewritten history looks like from here
+        self._write("content/a.md", "one")
+        self._commit_all()
+
+        self.assertIsNone(
+            changed_pages(self.root, self.content, "0" * 40, self._head())
+        )
+
+
+@mock.patch.object(hugo, "INDEX_NAME", "docs")
+@mock.patch.object(hugo, "TYPE_LABEL", "Documentation")
+@mock.patch.object(hugo, "BASE_URL", "https://docs.example.com")
+@mock.patch.object(hugo, "OPENSEARCH_ENDPOINT", "http://localhost:9200")
+@mock.patch.object(hugo, "REPOSITORY_SUBFOLDER", "content")
+@mock.patch.object(hugo, "REPOSITORY_URL", "https://github.com/giantswarm/docs.git")
+class TestIncrementalRun(GitRepoTestCase):
+    """
+    run() over a real repository, which is the only way to see what a commit
+    range does to the live index.
+    """
+
+    PAGE = "---\ntitle: {title}\n---\n\nBody of {title}.\n"
+
+    def setUp(self) -> None:
+        # run() derives the clone path from SOURCE_PATH and the repository
+        # name, so the repository has to sit where it would look for it.
+        self.source = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.source, True)
+        self.root = os.path.join(self.source, "docs")
+        os.makedirs(self.root)
+        self.init_repo()
+
+        self.fake = FakeOpenSearch()
+        self.es = cast(OpenSearch, self.fake)
+
+        patcher = mock.patch.object(hugo, "SOURCE_PATH", self.source)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _page(self, relative: str, title: str) -> None:
+        self._write(f"content/{relative}", self.PAGE.format(title=title))
+
+    def _run(self) -> None:
+        head = self._head()
+        with (
+            mock.patch.object(
+                hugo, "make_github_api_request", return_value=(True, {"sha": head}, 200)
+            ),
+            mock.patch.object(hugo, "OpenSearch", return_value=self.es),
+            # the repository is already where a clone would put it
+            mock.patch.object(hugo, "clone_repo", return_value=head),
+            mock.patch.object(hugo.time, "sleep"),
+        ):
+            hugo.run()
+
+    def _live(self) -> str:
+        return self.fake.indices.aliases["docs"][0]
+
+    def test_first_run_builds_the_index_and_records_its_state(self) -> None:
+        self._page("guides/one.md", "One")
+        self._page("guides/two.md", "Two")
+        self._commit_all()
+
+        self._run()
+
+        live = self._live()
+        self.assertEqual(
+            set(self.fake.documents),
+            {f"{live}//guides/one/", f"{live}//guides/two/"},
+        )
+        self.assertEqual(
+            self.fake.indices.meta[live]["last_indexed_commit"], self._head()
+        )
+
+    def test_a_run_at_the_indexed_commit_writes_nothing(self) -> None:
+        self._page("guides/one.md", "One")
+        self._commit_all()
+        self._run()
+        live = self._live()
+
+        self.fake.documents.clear()
+        self._run()
+
+        self.assertEqual(self.fake.documents, {})
+        self.assertEqual(self.fake.indices.aliases["docs"], [live])
+        self.assertEqual(self.fake.indices.deleted, [])
+
+    def test_a_changed_page_is_the_only_one_written(self) -> None:
+        self._page("guides/one.md", "One")
+        self._page("guides/two.md", "Two")
+        self._commit_all()
+        self._run()
+        live = self._live()
+
+        self.fake.documents.clear()
+        self._page("guides/two.md", "Two, revised")
+        self._commit_all()
+        self._run()
+
+        self.assertEqual(set(self.fake.documents), {f"{live}//guides/two/"})
+        self.assertEqual(
+            self.fake.documents[f"{live}//guides/two/"]["title"], "Two, revised"
+        )
+        # the alias still points at the index the first run built
+        self.assertEqual(self.fake.indices.aliases["docs"], [live])
+
+    def test_a_deleted_page_loses_its_record(self) -> None:
+        self._page("guides/one.md", "One")
+        self._page("guides/two.md", "Two")
+        self._commit_all()
+        self._run()
+        live = self._live()
+
+        os.remove(os.path.join(self.root, "content", "guides", "two.md"))
+        self._commit_all()
+        self._run()
+
+        self.assertEqual(set(self.fake.documents), {f"{live}//guides/one/"})
+
+    def test_a_page_that_stops_parsing_loses_its_record(self) -> None:
+        self._page("guides/one.md", "One")
+        self._commit_all()
+        self._run()
+
+        self._write("content/guides/one.md", '---\ntitle: "One\nweight: [1, 2\n---\n')
+        self._commit_all()
+        self._run()
+
+        # a rebuild would leave the page out, so an update does not keep the
+        # record it had before, which no longer says what the page says
+        self.assertEqual(self.fake.documents, {})
+
+    def test_a_failed_update_applies_the_same_range_again(self) -> None:
+        self._page("guides/one.md", "One")
+        self._commit_all()
+        self._run()
+        live = self._live()
+        indexed = self.fake.indices.meta[live]["last_indexed_commit"]
+
+        self._page("guides/two.md", "Two")
+        self._commit_all()
+        self.fake.index_error = EngineDown("connection refused")
+        with self.assertRaises(SystemExit) as caught:
+            self._run()
+
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(self.fake.indices.meta[live]["last_indexed_commit"], indexed)
+
+        self.fake.index_error = None
+        self._run()
+
+        self.assertIn(f"{live}//guides/two/", self.fake.documents)
+        self.assertEqual(
+            self.fake.indices.meta[live]["last_indexed_commit"], self._head()
+        )
+
+    def test_a_mapping_change_builds_the_index_again(self) -> None:
+        self._page("guides/one.md", "One")
+        self._commit_all()
+        self._run()
+        first = self._live()
+
+        self._page("guides/two.md", "Two")
+        self._commit_all()
+        with mock.patch.object(
+            hugo, "DOCS_INDEX_MAPPING", {"properties": {"title": {"type": "text"}}}
+        ):
+            self._run()
+
+        # nothing applies a mapping to an index that exists, so the whole index
+        # is built again rather than updated in place
+        second = self._live()
+        self.assertNotEqual(second, first)
+        self.assertIn(first, self.fake.indices.deleted)
+        self.assertEqual(
+            set(self.fake.documents),
+            {f"{second}//guides/one/", f"{second}//guides/two/"},
+        )
+
+    def test_a_history_rewrite_builds_the_index_again(self) -> None:
+        self._page("guides/one.md", "One")
+        self._commit_all()
+        self._run()
+        first = self._live()
+
+        self.fake.indices.meta[first]["last_indexed_commit"] = "0" * 40
+        self._page("guides/two.md", "Two")
+        self._commit_all()
+        self._run()
+
+        second = self._live()
+        self.assertNotEqual(second, first)
+        self.assertEqual(
+            set(self.fake.documents),
+            {f"{second}//guides/one/", f"{second}//guides/two/"},
+        )
 
 
 if __name__ == "__main__":
