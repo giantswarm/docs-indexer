@@ -612,7 +612,9 @@ def ensure_index(es: OpenSearch, index_name: str) -> None:
 # Indices this indexer creates are named after the alias plus the commit they
 # were built from. That commit is not what the index is current with, because
 # later runs write changes into it in place. _meta carries the current state.
-INDEX_SUFFIX_PATTERN = r"[0-9a-f]{40}"
+# A build that cannot use that name, because the live index already has it,
+# appends the fingerprint, so pruning has to recognise both forms.
+INDEX_SUFFIX_PATTERN = r"[0-9a-f]{40}(?:-[0-9a-f]{16})?"
 
 
 def prune_incomplete_indices(es: OpenSearch, keep: str) -> None:
@@ -623,17 +625,32 @@ def switch_alias(es: OpenSearch, index_name: str) -> None:
     _switch_alias(es, str(INDEX_NAME), index_name)
 
 
-def mapping_fingerprint() -> str:
-    """
-    A digest of the settings and mappings a new index would be created with.
+# Bump this when the way a page becomes a record changes: the shortcode or
+# heading rules, the Markdown conversion, the fields index_page() writes. A run
+# visits only the pages a commit touched, so nothing else would carry such a
+# change to the rest of the index.
+EXTRACTION_VERSION = 1
 
-    A run writes into the live index rather than building a new one, and
-    neither settings nor mappings can be changed on an index that exists. An
-    index whose fingerprint differs is therefore built again, which is the only
-    way a schema change reaches search.
+
+def index_fingerprint() -> str:
+    """
+    A digest of everything that decides what an index holds: the settings and
+    mappings it is created with, and the way a page is turned into a record.
+
+    A run writes into the live index rather than building a new one, so a
+    change to any of these would otherwise reach only the pages some later
+    commit happens to touch. An index whose fingerprint differs is built again,
+    which is the only way such a change reaches the whole of search.
     """
     canonical = json.dumps(
-        {"settings": index_settings, "mappings": DOCS_INDEX_MAPPING}, sort_keys=True
+        {
+            "settings": index_settings,
+            "mappings": DOCS_INDEX_MAPPING,
+            "extraction": EXTRACTION_VERSION,
+            "base_url": BASE_URL,
+            "type_label": TYPE_LABEL,
+        },
+        sort_keys=True,
     )
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
@@ -669,7 +686,7 @@ def indexed_state(es: OpenSearch, index_name: str) -> str | None:
     """
     meta = read_meta(es, index_name)
 
-    if "mapping_fingerprint" not in meta:
+    if "index_fingerprint" not in meta:
         logging.info(
             f"Index {index_name} carries no state, which is what an index "
             "built before this indexer could update one looks like. It has to "
@@ -677,10 +694,10 @@ def indexed_state(es: OpenSearch, index_name: str) -> str | None:
         )
         return None
 
-    if meta["mapping_fingerprint"] != mapping_fingerprint():
+    if meta["index_fingerprint"] != index_fingerprint():
         logging.info(
-            f"Index {index_name} was built with different settings or "
-            "mappings, so it has to be built again."
+            f"Index {index_name} was built with different settings, mappings "
+            "or extraction rules, so it has to be built again."
         )
         return None
 
@@ -705,12 +722,13 @@ def index_pages(
     repo_path: str,
     pages: list[dict[str, Any]],
     last_modified: dict[str, datetime],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
-    Write these pages to the index and return the ones that were skipped. A
-    skipped page is one the indexer could not turn into a record. Any other
-    failure says the index cannot be trusted and is left to the caller.
+    Write these pages to the index and return (written, skipped). A skipped
+    page is one the indexer could not turn into a record. Any other failure
+    says the index cannot be trusted and is left to the caller.
     """
+    written: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
 
     for page in pages:
@@ -727,8 +745,10 @@ def index_pages(
         except PageError as e:
             logging.warning(f"Skipping page {page['uri']}: {e}")
             skipped.append(page)
+        else:
+            written.append(page)
 
-    return skipped
+    return written, skipped
 
 
 def build_index(
@@ -737,6 +757,7 @@ def build_index(
     repo_path: str,
     pages: list[dict[str, Any]],
     last_modified: dict[str, datetime],
+    live: str | None = None,
 ) -> None:
     """
     Build the whole index and put the alias on it. This is what the first run
@@ -744,11 +765,18 @@ def build_index(
     brought up to date in place.
     """
     index_name = f"{INDEX_NAME}-{sha}"
+
+    if index_name == live:
+        # The live index was built from this very commit, and a build is the
+        # only way to apply what changed, so it cannot be skipped as complete.
+        # Build beside it under a name the alias switch retires afterwards.
+        index_name = f"{index_name}-{index_fingerprint()}"
+
     check_index(es, index_name)
     ensure_index(es, index_name)
 
-    skipped = index_pages(es, index_name, repo_path, pages, last_modified)
-    logging.info(f"Indexed {len(pages) - len(skipped)} pages, skipped {len(skipped)}")
+    written, skipped = index_pages(es, index_name, repo_path, pages, last_modified)
+    logging.info(f"Indexed {len(written)} pages, skipped {len(skipped)}")
 
     if too_many_skipped(len(skipped), len(pages)):
         logging.error(
@@ -762,7 +790,7 @@ def build_index(
     write_meta(
         es,
         index_name,
-        {"last_indexed_commit": sha, "mapping_fingerprint": mapping_fingerprint()},
+        {"last_indexed_commit": sha, "index_fingerprint": index_fingerprint()},
     )
     switch_alias(es, index_name)
 
@@ -783,18 +811,24 @@ def update_index(
     No ceiling applies here. It asks what share of the documentation is
     missing, and a commit range says nothing about that.
     """
-    skipped = index_pages(es, index_name, repo_path, changed, last_modified)
+    written, skipped = index_pages(es, index_name, repo_path, changed, last_modified)
+
+    # Several files lead to one uri, so a page that moved between two of them,
+    # foo.md becoming foo/_index.md for instance, arrives as a delete and an
+    # add of the same uri. Removing what was just written would lose the page.
+    live_uris = {page["uri"] for page in written}
 
     # A page the indexer cannot read would otherwise keep the record it had
     # before, and search would answer with content the page no longer carries.
     # A rebuild leaves such a page out, so this does too.
+    deleted = 0
     for page in removed + skipped:
+        if page["uri"] in live_uris:
+            continue
         delete_page(es, index_name, page["uri"])
+        deleted += 1
 
-    logging.info(
-        f"Wrote {len(changed) - len(skipped)} pages to {index_name} and "
-        f"removed {len(removed) + len(skipped)}"
-    )
+    logging.info(f"Wrote {len(written)} pages to {index_name} and removed {deleted}")
 
     meta = read_meta(es, index_name)
     meta["last_indexed_commit"] = sha
@@ -861,8 +895,6 @@ def run() -> None:
             )
         sys.exit(1)
 
-    last_modified = get_last_modified(main_path)
-
     content_path = main_path
     if REPOSITORY_SUBFOLDER is not None:
         content_path += os.sep + REPOSITORY_SUBFOLDER
@@ -871,6 +903,9 @@ def run() -> None:
     if last_indexed == cloned_sha:
         logging.info(f"Index {live} is up to date with {cloned_sha}.")
         return
+
+    # Only needed from here on, and it walks the whole history.
+    last_modified = get_last_modified(main_path)
 
     try:
         if live is not None and last_indexed is not None:
@@ -888,7 +923,9 @@ def run() -> None:
                 "from here. Building the index again."
             )
 
-        build_index(es, cloned_sha, main_path, get_pages(content_path), last_modified)
+        build_index(
+            es, cloned_sha, main_path, get_pages(content_path), last_modified, live
+        )
     except Exception as e:
         logging.error(f"Indexing failed: {e}")
         logging.error(
