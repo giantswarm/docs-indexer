@@ -762,34 +762,6 @@ class TestRun(unittest.TestCase):
         self.assertEqual(meta["last_indexed_commit"], self.sha)
         self.assertEqual(meta["index_fingerprint"], hugo.index_fingerprint())
 
-    def test_a_build_records_when_it_was_built(self) -> None:
-        self._run(self._pages(good=1, broken=0))
-
-        built = hugo.last_full_build(self.fake.indices.meta[self.new])
-        assert built is not None
-        self.assertLess(datetime.now(timezone.utc) - built, timedelta(minutes=1))
-
-
-class TestLastFullBuild(unittest.TestCase):
-    def test_a_stamp_this_indexer_wrote(self) -> None:
-        built = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
-
-        self.assertEqual(
-            hugo.last_full_build({"last_full_build": built.isoformat()}), built
-        )
-
-    def test_an_index_that_does_not_say(self) -> None:
-        self.assertIsNone(hugo.last_full_build({}))
-
-    def test_a_stamp_that_is_not_a_date(self) -> None:
-        self.assertIsNone(hugo.last_full_build({"last_full_build": "last tuesday"}))
-
-    def test_a_stamp_without_an_offset_is_read_as_utc(self) -> None:
-        self.assertEqual(
-            hugo.last_full_build({"last_full_build": "2026-12-01T09:00:00"}),
-            datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
-        )
-
 
 class TestIsPage(unittest.TestCase):
     content = os.path.join("repo", "content")
@@ -957,6 +929,12 @@ class TestIncrementalRun(GitRepoTestCase):
 
     def _live(self) -> str:
         return self.fake.indices.aliases["docs"][0]
+
+    def _age(self, index_name: str) -> None:
+        """Make an index look older than a run is willing to leave it."""
+        self.fake.indices.created[index_name] = (
+            datetime.now(timezone.utc) - hugo.REBUILD_AFTER - timedelta(days=1)
+        )
 
     def test_first_run_builds_the_index_and_records_its_state(self) -> None:
         self._page("guides/one.md", "One")
@@ -1147,33 +1125,40 @@ class TestIncrementalRun(GitRepoTestCase):
             {f"{second}//guides/one/", f"{second}//guides/two/"},
         )
 
-    def test_an_index_not_built_for_a_week_is_built_again(self) -> None:
-        # an update visits only what a commit touched, so the whole index is
+    def test_an_index_not_read_in_full_for_a_week_is_built_again(self) -> None:
+        # an update visits only what a commit touched, so the whole source is
         # read again now and then to pick up whatever drifted from its page
         self._page("guides/one.md", "One")
         self._commit_all()
         self._run()
         first = self._live()
 
-        stale = datetime.now(timezone.utc) - hugo.REBUILD_AFTER - timedelta(days=1)
-        self.fake.indices.meta[first]["last_full_build"] = stale.isoformat()
+        self._age(first)
         self._run()
 
-        self.assertNotEqual(self._live(), first)
+        second = self._live()
+        self.assertNotEqual(second, first)
+        self.assertEqual(set(self.fake.documents), {f"{second}//guides/one/"})
 
-    def test_an_update_leaves_the_build_date_alone(self) -> None:
+    def test_an_update_does_not_postpone_the_rebuild(self) -> None:
+        # the clock runs from the build, not from the last change, so a commit
+        # on an index that is due does not win it another week
         self._page("guides/one.md", "One")
         self._commit_all()
         self._run()
-        live = self._live()
-        built = self.fake.indices.meta[live]["last_full_build"]
+        first = self._live()
 
+        self._age(first)
         self._page("guides/two.md", "Two")
         self._commit_all()
         self._run()
 
-        self.assertEqual(self.fake.indices.aliases["docs"], [live])
-        self.assertEqual(self.fake.indices.meta[live]["last_full_build"], built)
+        second = self._live()
+        self.assertNotEqual(second, first)
+        self.assertEqual(
+            set(self.fake.documents),
+            {f"{second}//guides/one/", f"{second}//guides/two/"},
+        )
 
 
 if __name__ == "__main__":
