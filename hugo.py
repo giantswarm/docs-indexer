@@ -1,5 +1,5 @@
 from bs4 import BeautifulSoup
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from opensearchpy import OpenSearch
 from opensearchpy.exceptions import NotFoundError
 from markdown import markdown
@@ -679,6 +679,36 @@ def write_meta(es: OpenSearch, index_name: str, meta: dict[str, Any]) -> None:
     es.indices.put_mapping(index=index_name, body={"_meta": meta})
 
 
+# How long an index may go without being built in full. An update visits only
+# the pages a commit touched, so a record that drifted from its page, because
+# a run could not read the file or git named its path in a form the diff
+# parser skips, would stay wrong for as long as nobody edits that page. A build
+# every so often brings the whole index back to what the source says.
+REBUILD_AFTER = timedelta(days=7)
+
+
+def last_full_build(meta: dict[str, Any]) -> datetime | None:
+    """
+    When this index was last built in full, or None when it does not say.
+    """
+    stamp = meta.get("last_full_build")
+    if not stamp:
+        return None
+
+    try:
+        built = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        logging.warning(f"Cannot read last_full_build {stamp!r} as a date.")
+        return None
+
+    # A stamp this indexer wrote carries an offset. One that does not came
+    # from somewhere else, and UTC is the reading that cannot be early.
+    if built.tzinfo is None:
+        built = built.replace(tzinfo=timezone.utc)
+
+    return built
+
+
 def indexed_state(es: OpenSearch, index_name: str) -> str | None:
     """
     The commit this index is current with, or None when it cannot be brought up
@@ -698,6 +728,22 @@ def indexed_state(es: OpenSearch, index_name: str) -> str | None:
         logging.info(
             f"Index {index_name} was built with different settings, mappings "
             "or extraction rules, so it has to be built again."
+        )
+        return None
+
+    built = last_full_build(meta)
+    if built is None:
+        logging.info(
+            f"Index {index_name} does not say when it was last built in full, "
+            "so it is built again."
+        )
+        return None
+
+    age = datetime.now(timezone.utc) - built
+    if age > REBUILD_AFTER:
+        logging.info(
+            f"Index {index_name} was last built in full {age.days} days ago, "
+            "so it is built again to pick up whatever an update missed."
         )
         return None
 
@@ -790,7 +836,11 @@ def build_index(
     write_meta(
         es,
         index_name,
-        {"last_indexed_commit": sha, "index_fingerprint": index_fingerprint()},
+        {
+            "last_indexed_commit": sha,
+            "index_fingerprint": index_fingerprint(),
+            "last_full_build": datetime.now(timezone.utc).isoformat(),
+        },
     )
     switch_alias(es, index_name)
 
