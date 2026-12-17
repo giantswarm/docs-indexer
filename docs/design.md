@@ -23,11 +23,12 @@ If that commit is the newest one on the source branch, there is nothing to do an
 
 Otherwise the indexer clones the repository and asks git what changed between the two commits. A page that was added or modified is written over the record it had, a page that was deleted loses its record, and nothing else is touched. A one-line fix to one page rewrites one record rather than all of them. Several files lead to one uri, so a page that moves between two of them, `foo.md` becoming `foo/_index.md` for instance, arrives as a delete and an add of the same uri. The delete is skipped there, because the record it names is the one the add has just written. The state in `_meta` only moves to the new commit once every change landed, so a run that fails applies the same range again.
 
-Three things send a run to building the whole index instead:
+Four things send a run to building the whole index instead:
 
 - No index carries the alias yet, which is the first run.
 - The index carries no state, which is what an index built before this indexer could update one looks like.
 - The fingerprint differs from the one the indexer would give an index today. Settings and mappings cannot be changed on an index that already exists, and a run visits only the pages a commit touched, so neither a schema change nor a change to the extraction rules would otherwise reach the rest of the index. A full build is the only way. Deleting the index the alias points at is no longer needed for that, and costs the source its search results until the run finishes.
+- The index is more than a week old. A build creates a new index and an update writes into the one already there, so how old an index is says when the whole source was last read into it. An update visits only the pages a commit touched, so a record that drifted from its page, because a run could not read the file or git named its path in a form the diff parser skips, would stay wrong until somebody edits that page. Reading everything now and then brings the index back to what the source says.
 
 A full build also happens when git cannot compare the two commits, which is what a rewritten history on the source repository looks like from here.
 
@@ -35,7 +36,7 @@ A full build creates an index named after the alias and the commit it was built 
 
     docs-0e45d8fc48a949604a8c8b2820fb3c61b67d15ae
 
-and writes every page into it. That name says which commit produced the index, not what the index is current with, because later runs write into it in place. `_meta` is the only place the current state lives. When the live index already carries that name, which is the case for a build that the fingerprint asked for rather than a new commit, the fingerprint is appended to it, so the build has somewhere to go and the alias switch retires the old one as usual.
+and writes every page into it. That name says which commit produced the index, not what the index is current with, because later runs write into it in place. `_meta` is the only place the current state lives. When the live index already carries that name, which is the case for a build the fingerprint or the age asked for rather than a new commit, the fingerprint is appended to it, so the build has somewhere to go and the alias switch retires the old one as usual.
 
 Two kinds of failure can happen while an index is being written to, and they are handled differently. A page the indexer cannot turn into a record, such as one whose front matter does not parse or one it cannot read, affects that page only. The run logs it, counts it and carries on, so one broken document does not keep every other page out of search. The page is left out of the index, and an update removes the record it had, because a record no page backs any more would answer searches with content the page no longer carries. A page that carries no front matter at all is not one of these: Hugo renders it, so it keeps its record.
 

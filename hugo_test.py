@@ -930,6 +930,12 @@ class TestIncrementalRun(GitRepoTestCase):
     def _live(self) -> str:
         return self.fake.indices.aliases["docs"][0]
 
+    def _age(self, index_name: str) -> None:
+        """Make an index look older than a run is willing to leave it."""
+        self.fake.indices.created[index_name] = (
+            datetime.now(timezone.utc) - hugo.REBUILD_AFTER - timedelta(days=1)
+        )
+
     def test_first_run_builds_the_index_and_records_its_state(self) -> None:
         self._page("guides/one.md", "One")
         self._page("guides/two.md", "Two")
@@ -1108,6 +1114,41 @@ class TestIncrementalRun(GitRepoTestCase):
         first = self._live()
 
         self.fake.indices.meta[first]["last_indexed_commit"] = "0" * 40
+        self._page("guides/two.md", "Two")
+        self._commit_all()
+        self._run()
+
+        second = self._live()
+        self.assertNotEqual(second, first)
+        self.assertEqual(
+            set(self.fake.documents),
+            {f"{second}//guides/one/", f"{second}//guides/two/"},
+        )
+
+    def test_an_index_not_read_in_full_for_a_week_is_built_again(self) -> None:
+        # an update visits only what a commit touched, so the whole source is
+        # read again now and then to pick up whatever drifted from its page
+        self._page("guides/one.md", "One")
+        self._commit_all()
+        self._run()
+        first = self._live()
+
+        self._age(first)
+        self._run()
+
+        second = self._live()
+        self.assertNotEqual(second, first)
+        self.assertEqual(set(self.fake.documents), {f"{second}//guides/one/"})
+
+    def test_an_update_does_not_postpone_the_rebuild(self) -> None:
+        # the clock runs from the build, not from the last change, so a commit
+        # on an index that is due does not win it another week
+        self._page("guides/one.md", "One")
+        self._commit_all()
+        self._run()
+        first = self._live()
+
+        self._age(first)
         self._page("guides/two.md", "Two")
         self._commit_all()
         self._run()

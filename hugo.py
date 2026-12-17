@@ -1,5 +1,5 @@
 from bs4 import BeautifulSoup
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from opensearchpy import OpenSearch
 from opensearchpy.exceptions import NotFoundError
 from markdown import markdown
@@ -24,6 +24,7 @@ except ImportError:
     from yaml import Loader
 
 from common import html2text
+from common import index_created_at
 from common import index_is_complete as _index_is_complete
 from common import index_may_be_in_flight
 from common import index_settings
@@ -679,6 +680,14 @@ def write_meta(es: OpenSearch, index_name: str, meta: dict[str, Any]) -> None:
     es.indices.put_mapping(index=index_name, body={"_meta": meta})
 
 
+# How long an index may go without being read in full. An update visits only
+# the pages a commit touched, so a record that drifted from its page, because
+# a run could not read the file or git named its path in a form the diff
+# parser skips, would stay wrong for as long as nobody edits that page. A build
+# every so often brings the whole index back to what the source says.
+REBUILD_AFTER = timedelta(days=7)
+
+
 def indexed_state(es: OpenSearch, index_name: str) -> str | None:
     """
     The commit this index is current with, or None when it cannot be brought up
@@ -698,6 +707,18 @@ def indexed_state(es: OpenSearch, index_name: str) -> str | None:
         logging.info(
             f"Index {index_name} was built with different settings, mappings "
             "or extraction rules, so it has to be built again."
+        )
+        return None
+
+    # A build creates a new index and an update writes into the one that is
+    # already there, so an index is as old as the last full read of the source.
+    entry = es.indices.get(index=index_name)[index_name]
+    age = datetime.now(timezone.utc) - index_created_at(entry)
+
+    if age > REBUILD_AFTER:
+        logging.info(
+            f"Index {index_name} was built {age.days} days ago, so it is built "
+            "again to pick up whatever an update missed."
         )
         return None
 
