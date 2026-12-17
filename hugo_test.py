@@ -564,6 +564,15 @@ class TestPruneIncompleteIndices(unittest.TestCase):
 
         self.assertEqual(indices.deleted, [])
 
+    def test_a_build_beside_the_live_index_is_collected(self) -> None:
+        # a build the fingerprint asked for appends it to the commit name
+        orphan = f"{self.orphan}-{'1' * 16}"
+        es, indices = fake_client(indices=[orphan])
+
+        hugo.prune_incomplete_indices(es, keep=self.new)
+
+        self.assertEqual(indices.deleted, [orphan])
+
     def test_undeletable_index_does_not_fail_the_run(self) -> None:
         es, indices = fake_client(indices=[self.orphan])
         indices.delete = mock.Mock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
@@ -751,7 +760,7 @@ class TestRun(unittest.TestCase):
 
         meta = self.fake.indices.meta[self.new]
         self.assertEqual(meta["last_indexed_commit"], self.sha)
-        self.assertEqual(meta["mapping_fingerprint"], hugo.mapping_fingerprint())
+        self.assertEqual(meta["index_fingerprint"], hugo.index_fingerprint())
 
 
 class TestIsPage(unittest.TestCase):
@@ -848,6 +857,19 @@ class TestChangedPages(GitRepoTestCase):
         self._commit_all()
 
         self.assertEqual(self._changed(first), (["/new/"], ["/old/"]))
+
+    def test_a_page_that_becomes_a_section_keeps_one_uri(self) -> None:
+        # the add and the delete name the same uri, which update_index has to
+        # tell apart from a plain delete
+        self._write("content/foo.md", "a leaf page")
+        self._commit_all()
+        first = self._head()
+
+        os.remove(os.path.join(self.content, "foo.md"))
+        self._write("content/foo/_index.md", "now a section")
+        self._commit_all()
+
+        self.assertEqual(self._changed(first), (["/foo/"], ["/foo/"]))
 
     def test_a_commit_that_is_not_there_cannot_be_compared(self) -> None:
         # what a rewritten history looks like from here
@@ -1027,6 +1049,56 @@ class TestIncrementalRun(GitRepoTestCase):
         self.assertEqual(
             set(self.fake.documents),
             {f"{second}//guides/one/", f"{second}//guides/two/"},
+        )
+
+    def test_a_mapping_change_with_no_new_commit_builds_the_index_again(self) -> None:
+        # the live index is named after the commit it was built from, so with
+        # no commit since, a build lands on that very name and must not take
+        # the name as a sign that there is nothing to do
+        self._page("guides/one.md", "One")
+        self._commit_all()
+        self._run()
+        first = self._live()
+
+        with mock.patch.object(
+            hugo, "DOCS_INDEX_MAPPING", {"properties": {"title": {"type": "text"}}}
+        ):
+            self._run()
+
+        second = self._live()
+        self.assertNotEqual(second, first)
+        self.assertIn(first, self.fake.indices.deleted)
+        self.assertEqual(set(self.fake.documents), {f"{second}//guides/one/"})
+
+    def test_an_extraction_change_builds_the_index_again(self) -> None:
+        # a run visits only the pages a commit touched, so a change to the way
+        # a page becomes a record reaches the rest of the index only this way
+        self._page("guides/one.md", "One")
+        self._commit_all()
+        self._run()
+        first = self._live()
+
+        with mock.patch.object(hugo, "EXTRACTION_VERSION", 99):
+            self._run()
+
+        self.assertNotEqual(self._live(), first)
+
+    def test_a_page_that_becomes_a_section_keeps_its_record(self) -> None:
+        # guides/one.md and guides/one/_index.md are the same uri, so this
+        # arrives as a delete and an add of /guides/one/
+        self._page("guides/one.md", "One")
+        self._commit_all()
+        self._run()
+        live = self._live()
+
+        os.remove(os.path.join(self.root, "content", "guides", "one.md"))
+        self._page("guides/one/_index.md", "One, now a section")
+        self._commit_all()
+        self._run()
+
+        self.assertEqual(set(self.fake.documents), {f"{live}//guides/one/"})
+        self.assertEqual(
+            self.fake.documents[f"{live}//guides/one/"]["title"], "One, now a section"
         )
 
     def test_a_history_rewrite_builds_the_index_again(self) -> None:
