@@ -14,6 +14,7 @@ import sys
 import time
 import urllib3
 import yaml
+from importlib import metadata
 from random import uniform
 from typing import Any, Literal
 
@@ -31,6 +32,7 @@ from common import index_settings
 from common import PageError
 from common import prune_incomplete_indices as _prune_incomplete_indices
 from common import switch_alias as _switch_alias
+from common import too_many_removed
 from common import too_many_skipped
 
 OPENSEARCH_ENDPOINT = os.getenv("OPENSEARCH_ENDPOINT")
@@ -307,6 +309,9 @@ def get_pages(root_path: str) -> list[dict[str, Any]]:
     return pages
 
 
+COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
 def changed_pages(
     repo_path: str, content_path: str, old_sha: str, new_sha: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
@@ -318,6 +323,19 @@ def changed_pages(
     rewritten history on the source repository looks like from here. The caller
     builds the index again from scratch then.
     """
+    # Both of these end up on a command line, and old_sha comes out of the
+    # index's own state. A value starting with a dash is read as an option:
+    # --output=<path> makes git write the diff to a file and print nothing,
+    # which arrives here as a range that changed no page at all, after which
+    # the stored commit moves on. Anything that is not a plain commit id sends
+    # the run to a full build, which needs no range.
+    if not (COMMIT_SHA.match(old_sha) and COMMIT_SHA.match(new_sha)):
+        logging.warning(
+            "Not a commit id, so what changed cannot be read. Building the "
+            "index again."
+        )
+        return None
+
     try:
         diff = check_output(
             [
@@ -329,6 +347,9 @@ def changed_pages(
                 "diff",
                 "--no-renames",
                 "--name-status",
+                # Nothing after this is read as an option, whatever it begins
+                # with.
+                "--end-of-options",
                 f"{old_sha}..{new_sha}",
             ],
             stderr=DEVNULL,
@@ -633,6 +654,27 @@ def switch_alias(es: OpenSearch, index_name: str) -> None:
 # change to the rest of the index.
 EXTRACTION_VERSION = 1
 
+# The libraries that decide how a page becomes a record. An upgrade of any of
+# them can change the output as much as our own rules can, and nothing bumps
+# EXTRACTION_VERSION when Renovate bumps a dependency, so the installed
+# versions are part of the fingerprint and an upgrade rebuilds the index once.
+EXTRACTION_LIBRARIES = ("Markdown", "beautifulsoup4", "PyYAML")
+
+
+def extraction_libraries() -> dict[str, str]:
+    """
+    The installed version of each library the extraction depends on.
+    """
+    versions: dict[str, str] = {}
+    for name in EXTRACTION_LIBRARIES:
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            # Recorded as missing rather than left out, so that a library
+            # appearing or disappearing still changes the fingerprint.
+            versions[name] = "unknown"
+    return versions
+
 
 def index_fingerprint() -> str:
     """
@@ -649,8 +691,16 @@ def index_fingerprint() -> str:
             "settings": index_settings,
             "mappings": DOCS_INDEX_MAPPING,
             "extraction": EXTRACTION_VERSION,
+            "libraries": extraction_libraries(),
             "base_url": BASE_URL,
             "type_label": TYPE_LABEL,
+            # These decide which files are pages at all and what uri each one
+            # gets. After the subfolder changes, every untouched page keeps a
+            # record under a uri that no longer exists, and a page that has
+            # come into scope gets none until something edits it.
+            "repository": REPOSITORY_HANDLE,
+            "branch": REPOSITORY_BRANCH,
+            "subfolder": REPOSITORY_SUBFOLDER,
         },
         sort_keys=True,
     )
@@ -817,22 +867,42 @@ def build_index(
     switch_alias(es, index_name)
 
 
+def index_count(es: OpenSearch, index_name: str) -> int:
+    """
+    How many records the index holds.
+    """
+    result: dict[str, Any] = es.count(index=index_name)
+    return int(result.get("count", 0))
+
+
 def update_index(
     es: OpenSearch,
     index_name: str,
     sha: str,
     repo_path: str,
+    content_path: str,
     changed: list[dict[str, Any]],
     removed: list[dict[str, Any]],
     last_modified: dict[str, datetime],
-) -> None:
+) -> bool:
     """
     Apply one commit range to the live index. The state only moves once every
     change landed, so a run that fails applies the same range again.
 
-    No ceiling applies here. It asks what share of the documentation is
-    missing, and a commit range says nothing about that.
+    How much an update may take out of the index is capped. The share is of
+    the index rather than of the commit range, because a range says nothing
+    about how much of the documentation is missing.
+
+    Returns False when the range would take out more than that, having
+    removed nothing and left the state where it was. The caller builds the
+    index again, which decides the same question with the whole checkout in
+    hand: pages that are really gone produce a smaller index, and a source
+    that has become unreadable trips the ceiling a build already has.
     """
+    # Read before anything is written, so the ceiling is a share of what
+    # search holds going in.
+    live_total = index_count(es, index_name)
+
     written, skipped = index_pages(es, index_name, repo_path, changed, last_modified)
 
     # Several files lead to one uri, so a page that moved between two of them,
@@ -843,18 +913,66 @@ def update_index(
     # A page the indexer cannot read would otherwise keep the record it had
     # before, and search would answer with content the page no longer carries.
     # A rebuild leaves such a page out, so this does too.
-    deleted = 0
-    for page in removed + skipped:
-        if page["uri"] in live_uris:
-            continue
-        delete_page(es, index_name, page["uri"])
-        deleted += 1
+    candidates = [page for page in removed + skipped if page["uri"] not in live_uris]
 
-    logging.info(f"Wrote {len(written)} pages to {index_name} and removed {deleted}")
+    to_delete: list[dict[str, Any]] = []
+    rescued: list[dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+
+    if candidates:
+        # The uri can still belong to another file the commit left alone:
+        # guides/one.md deleted while guides/one/_index.md stays, or a page
+        # that stopped parsing beside one that reads. The site still serves
+        # that uri, so the surviving file is indexed instead of the record
+        # being dropped.
+        survivors: dict[str, list[dict[str, Any]]] = {}
+        for page in get_pages(content_path):
+            survivors.setdefault(page["uri"], []).append(page)
+
+        for page in candidates:
+            others = [
+                other
+                for other in survivors.get(page["uri"], [])
+                if other["file_path"] != page["file_path"]
+            ]
+            if others:
+                rescued.append(others[0])
+            else:
+                to_delete.append(page)
+
+        # Two deleted files can name the same survivor, so index it once.
+        rescued = list({page["file_path"]: page for page in rescued}.values())
+
+    if rescued:
+        kept, unreadable = index_pages(
+            es, index_name, repo_path, rescued, last_modified
+        )
+        live_uris.update(page["uri"] for page in kept)
+        # The surviving file does not parse either, so there is nothing
+        # readable behind that uri after all.
+        to_delete.extend(page for page in unreadable if page["uri"] not in live_uris)
+
+    if to_delete and too_many_removed(len(to_delete), live_total):
+        logging.warning(
+            f"This range would remove {len(to_delete)} of {live_total} "
+            "records, more than the ceiling allows. Nothing was removed. "
+            "Building the index again instead, which can tell pages that are "
+            "really gone from a source that stopped being readable."
+        )
+        return False
+
+    for page in to_delete:
+        delete_page(es, index_name, page["uri"])
+
+    logging.info(
+        f"Wrote {len(written) + len(kept)} pages to {index_name} "
+        f"and removed {len(to_delete)}"
+    )
 
     meta = read_meta(es, index_name)
     meta["last_indexed_commit"] = sha
     write_meta(es, index_name, meta)
+    return True
 
 
 def run() -> None:
@@ -932,18 +1050,25 @@ def run() -> None:
     try:
         if live is not None and last_indexed is not None:
             changes = changed_pages(main_path, content_path, last_indexed, cloned_sha)
-            if changes is not None:
-                changed, removed = changes
-                update_index(
-                    es, live, cloned_sha, main_path, changed, removed, last_modified
+            if changes is None:
+                logging.warning(
+                    f"Cannot read what changed between {last_indexed} and "
+                    f"{cloned_sha}, which is what a rewritten history looks "
+                    "like from here. Building the index again."
                 )
-                return
-
-            logging.warning(
-                f"Cannot read what changed between {last_indexed} and "
-                f"{cloned_sha}, which is what a rewritten history looks like "
-                "from here. Building the index again."
-            )
+            else:
+                changed, removed = changes
+                if update_index(
+                    es,
+                    live,
+                    cloned_sha,
+                    main_path,
+                    content_path,
+                    changed,
+                    removed,
+                    last_modified,
+                ):
+                    return
 
         build_index(
             es, cloned_sha, main_path, get_pages(content_path), last_modified, live

@@ -88,6 +88,23 @@ def too_many_skipped(skipped: int, total: int) -> bool:
     return skipped > total * MAX_SKIPPED_SHARE
 
 
+def too_many_removed(removed: int, live_total: int) -> bool:
+    """
+    Report whether an update would take more out of the live index than the
+    ceiling allows.
+
+    The share is of the index, not of the commit range. A range says nothing
+    about how much of the documentation is missing, and one unreadable page in
+    a one-page commit is the whole range, so failing on that would wedge the
+    indexer. A change that makes a large part of the source unreadable is a
+    different thing, and this is what catches it.
+
+    One removal is always allowed, because a single page is never bulk damage
+    and a small source would otherwise be wedged by one broken page.
+    """
+    return removed > max(1, live_total * MAX_SKIPPED_SHARE)
+
+
 # An index carries no alias until the very last step of a run, so "unaliased" on
 # its own cannot tell a leftover from an index a run is still filling. The jobs
 # are capped at 600s (activeDeadlineSeconds), so nothing older than this can
