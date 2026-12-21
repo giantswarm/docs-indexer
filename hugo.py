@@ -18,10 +18,10 @@ from random import uniform
 from typing import Any, Literal
 
 try:
-    from yaml import CLoader as Loader
+    from yaml import CSafeLoader as SafeLoader
 except ImportError:
     print("WARNING: Using pure python YAML without accelaration of C libraries")
-    from yaml import Loader
+    from yaml import SafeLoader
 
 from common import html2text
 from common import index_created_at
@@ -463,7 +463,8 @@ def get_front_matter(
         front_matter_end = matches[1].start(1)
         try:
             data = yaml.load(
-                source_text[(front_matter_start + 3) : front_matter_end], Loader=Loader
+                source_text[(front_matter_start + 3) : front_matter_end],
+                Loader=SafeLoader,
             )
         except Exception as e:
             raise PageError(f"front matter of {path} does not parse: {e}") from e
@@ -554,7 +555,7 @@ def index_page(
 
 def read_crd(path: str) -> Any:
     with open(path, "rb") as crdfile:
-        crd = yaml.load(crdfile, Loader=Loader)
+        crd = yaml.load(crdfile, Loader=SafeLoader)
         return crd
 
 
