@@ -1236,14 +1236,19 @@ class TestIncrementalRun(GitRepoTestCase):
         self._run()
         live = self._live()
 
-        os.remove(os.path.join(self.root, "content", "guides", "one.md"))
+        # _index.md is written last by a build, so it is the record going in.
+        # Deleting it is what proves the survivor was read again: the title has
+        # to change to the one the remaining file carries.
+        self.assertEqual(
+            self.fake.documents[f"{live}//guides/one/"]["title"], "Section"
+        )
+
+        os.remove(os.path.join(self.root, "content", "guides", "one", "_index.md"))
         self._commit_all()
         self._run()
 
         self.assertEqual(set(self.fake.documents), {f"{live}//guides/one/"})
-        self.assertEqual(
-            self.fake.documents[f"{live}//guides/one/"]["title"], "Section"
-        )
+        self.assertEqual(self.fake.documents[f"{live}//guides/one/"]["title"], "Leaf")
 
     def test_a_source_that_stops_being_readable_removes_nothing(self) -> None:
         # a front matter change applied across the documentation that the
@@ -1274,7 +1279,9 @@ class TestIncrementalRun(GitRepoTestCase):
         self.assertEqual(self.fake.indices.aliases["docs"], [live])
         self.assertEqual(self.fake.indices.meta[live]["last_indexed_commit"], indexed)
 
-    def test_a_commit_that_really_deletes_most_pages_is_applied(self) -> None:
+    def test_a_commit_that_really_deletes_most_pages_builds_the_index_again(
+        self,
+    ) -> None:
         # the same share of the index, with the pages gone rather than broken.
         # A build answers from the whole checkout, so this one goes through.
         for number in range(20):
@@ -1293,6 +1300,57 @@ class TestIncrementalRun(GitRepoTestCase):
         self.assertEqual(
             {key for key in self.fake.documents if key.startswith(f"{second}/")},
             {f"{second}//guides/{number}/" for number in range(15, 20)},
+        )
+
+    def test_a_new_page_that_cannot_be_read_removes_nothing(self) -> None:
+        # a page the range adds has no record behind it, so failing to read it
+        # takes nothing out of the index and must not count against the
+        # removal ceiling
+        for number in range(20):
+            self._page(f"guides/{number}.md", f"Page {number}")
+        self._commit_all()
+        self._run()
+        live = self._live()
+        before = {key for key in self.fake.documents if key.startswith(f"{live}/")}
+
+        for number in range(3):
+            self._write(
+                f"content/guides/new-{number}.md",
+                '---\ntitle: "New\nweight: [1, 2\n---\n',
+            )
+        self._commit_all()
+        self._run()
+
+        self.assertEqual(
+            {key for key in self.fake.documents if key.startswith(f"{live}/")}, before
+        )
+        self.assertEqual(self.fake.indices.aliases["docs"], [live])
+        self.assertEqual(
+            self.fake.indices.meta[live]["last_indexed_commit"], self._head()
+        )
+
+    def test_two_files_on_one_uri_are_one_removal(self) -> None:
+        # content/foo.md and content/foo/index.md both render /foo/, so
+        # deleting both takes one record out, not two. Counting files would
+        # trip the ceiling and rebuild the whole index for one page.
+        for number in range(15):
+            self._page(f"guides/{number}.md", f"Page {number}")
+        self._page("foo.md", "Leaf")
+        self._page("foo/index.md", "Section")
+        self._commit_all()
+        self._run()
+        live = self._live()
+
+        os.remove(os.path.join(self.root, "content", "foo.md"))
+        os.remove(os.path.join(self.root, "content", "foo", "index.md"))
+        self._commit_all()
+        self._run()
+
+        # applied in place, so the alias never moved
+        self.assertEqual(self.fake.indices.aliases["docs"], [live])
+        self.assertNotIn(f"{live}//foo/", self.fake.documents)
+        self.assertEqual(
+            len({key for key in self.fake.documents if key.startswith(f"{live}/")}), 15
         )
 
 

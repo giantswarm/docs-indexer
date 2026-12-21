@@ -154,6 +154,8 @@ class FakeOpenSearch:
         self.documents[f"{index}/{id}"] = body
 
     def count(self, index: str) -> dict[str, Any]:
+        if self.index_error is not None:
+            raise self.index_error
         prefix = f"{index}/"
         return {"count": sum(1 for key in self.documents if key.startswith(prefix))}
 

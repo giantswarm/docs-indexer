@@ -372,6 +372,10 @@ def changed_pages(
         if status.startswith("D"):
             removed.append(record)
         else:
+            # A page this range adds has no record yet, so one that cannot be
+            # read takes nothing out of the index and must not be counted as a
+            # removal further on.
+            record["added"] = status.startswith("A")
             changed.append(record)
 
     return changed, removed
@@ -892,11 +896,14 @@ def update_index(
     the index rather than of the commit range, because a range says nothing
     about how much of the documentation is missing.
 
-    Returns False when the range would take out more than that, having
-    removed nothing and left the state where it was. The caller builds the
-    index again, which decides the same question with the whole checkout in
-    hand: pages that are really gone produce a smaller index, and a source
-    that has become unreadable trips the ceiling a build already has.
+    Returns False when the range would take out more than that. No record is
+    removed and the state does not move, so a later run applies the same range
+    again. The pages that could be read have been written by then, because
+    whether a page can be read is only known once it has been tried, so a
+    refused update is not a no-op. The caller builds the index again, which
+    decides the same question with the whole checkout in hand: pages that are
+    really gone produce a smaller index, and a source that has become
+    unreadable trips the ceiling a build already has.
     """
     # Read before anything is written, so the ceiling is a share of what
     # search holds going in.
@@ -911,8 +918,14 @@ def update_index(
 
     # A page the indexer cannot read would otherwise keep the record it had
     # before, and search would answer with content the page no longer carries.
-    # A rebuild leaves such a page out, so this does too.
-    candidates = [page for page in removed + skipped if page["uri"] not in live_uris]
+    # A rebuild leaves such a page out, so this does too. A page the range
+    # added is different: there is no record behind it, so an unreadable new
+    # page takes nothing away and counting it would refuse a harmless commit.
+    candidates = [
+        page
+        for page in removed + skipped
+        if page["uri"] not in live_uris and not page.get("added")
+    ]
 
     to_delete: list[dict[str, Any]] = []
     rescued: list[dict[str, Any]] = []
@@ -928,14 +941,23 @@ def update_index(
         for page in get_pages(content_path):
             survivors.setdefault(page["uri"], []).append(page)
 
+        # Files this run has already failed to read. Handing one to the
+        # indexer a second time fails the same way and logs the same warning
+        # twice.
+        unreadable_files = {page["file_path"] for page in skipped}
+
         for page in candidates:
             others = [
                 other
                 for other in survivors.get(page["uri"], [])
                 if other["file_path"] != page["file_path"]
+                and other["file_path"] not in unreadable_files
             ]
             if others:
-                rescued.append(others[0])
+                # A build writes every file in this order and the last one
+                # wins, so taking the last leaves the same record behind as a
+                # rebuild would.
+                rescued.append(others[-1])
             else:
                 to_delete.append(page)
 
@@ -950,6 +972,15 @@ def update_index(
         # The surviving file does not parse either, so there is nothing
         # readable behind that uri after all.
         to_delete.extend(page for page in unreadable if page["uri"] not in live_uris)
+
+    # One record can be named by several files, and the rescue may have just
+    # written a uri the first pass wanted gone. The ceiling is a count of
+    # records, so collapse the files onto the uris they share.
+    to_delete = [
+        page
+        for page in {page["uri"]: page for page in to_delete}.values()
+        if page["uri"] not in live_uris
+    ]
 
     if to_delete and too_many_removed(len(to_delete), live_total):
         logging.warning(
@@ -1050,10 +1081,12 @@ def run() -> None:
         if live is not None and last_indexed is not None:
             changes = changed_pages(main_path, content_path, last_indexed, cloned_sha)
             if changes is None:
+                # Either the stored commit is not a commit id, which the
+                # reader has already said, or git cannot compare the two,
+                # which is what a rewritten history looks like from here.
                 logging.warning(
                     f"Cannot read what changed between {last_indexed} and "
-                    f"{cloned_sha}, which is what a rewritten history looks "
-                    "like from here. Building the index again."
+                    f"{cloned_sha}. Building the index again."
                 )
             else:
                 changed, removed = changes
