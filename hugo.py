@@ -331,8 +331,7 @@ def changed_pages(
     # the run to a full build, which needs no range.
     if not (COMMIT_SHA.match(old_sha) and COMMIT_SHA.match(new_sha)):
         logging.warning(
-            "Not a commit id, so what changed cannot be read. Building the "
-            "index again."
+            "Not a commit id, so what changed cannot be read. Building the index again."
         )
         return None
 
