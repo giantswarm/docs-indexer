@@ -17,11 +17,15 @@ The `hugo` indexer keeps that state inside the index instead, in the `_meta` obj
       "index_fingerprint": "a3f1c0d9e2b47856"
     }
 
-`last_indexed_commit` is the commit of the source repository the index is current with. `index_fingerprint` is a digest of everything that decides what the index holds: the settings and the mapping it was created with, and the way a page is turned into a record.
+`last_indexed_commit` is the commit of the source repository the index is current with. `index_fingerprint` is a digest of everything that decides what the index holds: the settings and the mapping it was created with, the way a page is turned into a record, and the repository, branch and content subfolder it was read from. The installed version of each library the extraction depends on is part of it too, because an upgrade of one of those can change what a page becomes as much as our own rules can.
 
 If that commit is the newest one on the source branch, there is nothing to do and the command finishes with a success exit code.
 
-Otherwise the indexer clones the repository and asks git what changed between the two commits. A page that was added or modified is written over the record it had, a page that was deleted loses its record, and nothing else is touched. A one-line fix to one page rewrites one record rather than all of them. Several files lead to one uri, so a page that moves between two of them, `foo.md` becoming `foo/_index.md` for instance, arrives as a delete and an add of the same uri. The delete is skipped there, because the record it names is the one the add has just written. The state in `_meta` only moves to the new commit once every change landed, so a run that fails applies the same range again.
+Otherwise the indexer clones the repository and asks git what changed between the two commits. A page that was added or modified is written over the record it had, a page that was deleted loses its record, and nothing else is touched. A one-line fix to one page rewrites one record rather than all of them. The state in `_meta` only moves to the new commit once every change landed, so a run that fails applies the same range again.
+
+Several files lead to one uri, so `foo.md`, `foo/_index.md` and `foo/index.md` all render `/foo/`. Two things follow from that. A page that moves between two of them arrives as a delete and an add of the same uri, and the delete is skipped, because the record it names is the one the add has just written. And a file that is deleted while another one still renders its uri keeps its record: the checkout is asked whether any file still leads there, and that file is read into the index instead.
+
+A page the indexer cannot read loses its record as well, because a full build would leave such a page out and search would otherwise answer with content the page no longer carries. How many records one range may take out is capped at a share of the index, not of the range. A range says nothing about how much of the documentation is missing, and one unreadable page in a one-page commit is the whole range. A single removal is always allowed, since one page is never bulk damage.
 
 Four things send a run to building the whole index instead:
 
@@ -30,7 +34,9 @@ Four things send a run to building the whole index instead:
 - The fingerprint differs from the one the indexer would give an index today. Settings and mappings cannot be changed on an index that already exists, and a run visits only the pages a commit touched, so neither a schema change nor a change to the extraction rules would otherwise reach the rest of the index. A full build is the only way. Deleting the index the alias points at is no longer needed for that, and costs the source its search results until the run finishes.
 - The index is more than a week old. A build creates a new index and an update writes into the one already there, so how old an index is says when the whole source was last read into it. An update visits only the pages a commit touched, so a record that drifted from its page, because a run could not read the file or git named its path in a form the diff parser skips, would stay wrong until somebody edits that page. Reading everything now and then brings the index back to what the source says.
 
-A full build also happens when git cannot compare the two commits, which is what a rewritten history on the source repository looks like from here.
+A full build also happens in two cases where an update cannot be trusted with the answer. One is git being unable to compare the two commits, which is what a rewritten history on the source repository looks like from here, or a stored commit that is not a commit id at all. The other is a range that would take more out of the index than the cap allows. A build decides the same question with the whole checkout in hand: pages that really were deleted produce a correct smaller index, while a source that stopped being readable runs into the ceiling on skipped pages that a build already has, and a build that stops there has written nothing into the index that is in service.
+
+A refused update is not quite a no-op, though. Whether a page can be read is only known once it has been tried, so by the time the cap is weighed the pages that could be read have already been written over their old records. What the cap protects is the removals and the state: no record is taken out, `last_indexed_commit` stays where it was, and a later run applies the same range again.
 
 A full build creates an index named after the alias and the commit it was built from, for example
 

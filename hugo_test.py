@@ -880,6 +880,73 @@ class TestChangedPages(GitRepoTestCase):
             changed_pages(self.root, self.content, "0" * 40, self._head())
         )
 
+    def test_a_stored_commit_that_is_not_a_commit_id_is_refused(self) -> None:
+        # the stored commit reaches git as an argument, and an argument
+        # beginning with a dash is an option. --output= makes git write the
+        # diff to a file and print nothing, which would arrive here as a range
+        # that changed no page while the stored commit moved on.
+        self._write("content/a.md", "one")
+        self._commit_all()
+        stolen = os.path.join(self.root, "stolen.diff")
+
+        self.assertIsNone(
+            changed_pages(self.root, self.content, f"--output={stolen}", self._head())
+        )
+        self.assertFalse(os.path.exists(stolen))
+
+
+class TestIndexFingerprint(unittest.TestCase):
+    """
+    What has to change the fingerprint. An index whose fingerprint still
+    matches is written into in place, and a run visits only the pages a commit
+    touched, so anything missing from here reaches no other page ever.
+    """
+
+    def test_the_content_subfolder(self) -> None:
+        # it decides which files are pages at all, and the uri of every one
+        with mock.patch.object(hugo, "REPOSITORY_SUBFOLDER", "content/docs"):
+            narrow = hugo.index_fingerprint()
+        with mock.patch.object(hugo, "REPOSITORY_SUBFOLDER", "content"):
+            wide = hugo.index_fingerprint()
+
+        self.assertNotEqual(narrow, wide)
+
+    def test_the_repository(self) -> None:
+        with mock.patch.object(hugo, "REPOSITORY_HANDLE", "giantswarm/docs"):
+            docs = hugo.index_fingerprint()
+        with mock.patch.object(hugo, "REPOSITORY_HANDLE", "giantswarm/handbook"):
+            handbook = hugo.index_fingerprint()
+
+        self.assertNotEqual(docs, handbook)
+
+    def test_the_branch(self) -> None:
+        with mock.patch.object(hugo, "REPOSITORY_BRANCH", "main"):
+            main = hugo.index_fingerprint()
+        with mock.patch.object(hugo, "REPOSITORY_BRANCH", "next"):
+            other = hugo.index_fingerprint()
+
+        self.assertNotEqual(main, other)
+
+    def test_an_upgraded_extraction_library(self) -> None:
+        # nothing bumps EXTRACTION_VERSION when Renovate bumps Markdown, and
+        # the upgrade can change what a page becomes just as much
+        with mock.patch.object(
+            hugo, "extraction_libraries", return_value={"Markdown": "3.9"}
+        ):
+            before = hugo.index_fingerprint()
+        with mock.patch.object(
+            hugo, "extraction_libraries", return_value={"Markdown": "3.10"}
+        ):
+            after = hugo.index_fingerprint()
+
+        self.assertNotEqual(before, after)
+
+    def test_a_library_the_environment_does_not_report(self) -> None:
+        with mock.patch.object(hugo, "EXTRACTION_LIBRARIES", ("not-a-real-package",)):
+            self.assertEqual(
+                hugo.extraction_libraries(), {"not-a-real-package": "unknown"}
+            )
+
 
 @mock.patch.object(hugo, "INDEX_NAME", "docs")
 @mock.patch.object(hugo, "TYPE_LABEL", "Documentation")
@@ -1158,6 +1225,132 @@ class TestIncrementalRun(GitRepoTestCase):
         self.assertEqual(
             set(self.fake.documents),
             {f"{second}//guides/one/", f"{second}//guides/two/"},
+        )
+
+    def test_a_uri_another_file_still_renders_keeps_its_record(self) -> None:
+        # guides/one.md and guides/one/_index.md both render /guides/one/, so
+        # deleting one of them must not take the uri out of search
+        self._page("guides/one.md", "Leaf")
+        self._page("guides/one/_index.md", "Section")
+        self._commit_all()
+        self._run()
+        live = self._live()
+
+        # _index.md is written last by a build, so it is the record going in.
+        # Deleting it is what proves the survivor was read again: the title has
+        # to change to the one the remaining file carries.
+        self.assertEqual(
+            self.fake.documents[f"{live}//guides/one/"]["title"], "Section"
+        )
+
+        os.remove(os.path.join(self.root, "content", "guides", "one", "_index.md"))
+        self._commit_all()
+        self._run()
+
+        self.assertEqual(set(self.fake.documents), {f"{live}//guides/one/"})
+        self.assertEqual(self.fake.documents[f"{live}//guides/one/"]["title"], "Leaf")
+
+    def test_a_source_that_stops_being_readable_removes_nothing(self) -> None:
+        # a front matter change applied across the documentation that the
+        # parser cannot read. Every page lands in skipped, and deleting each
+        # one would empty search while the stored commit moved on.
+        for number in range(20):
+            self._page(f"guides/{number}.md", f"Page {number}")
+        self._commit_all()
+        self._run()
+        live = self._live()
+        indexed = self.fake.indices.meta[live]["last_indexed_commit"]
+        before = {key for key in self.fake.documents if key.startswith(f"{live}/")}
+
+        for number in range(15):
+            self._write(
+                f"content/guides/{number}.md", '---\ntitle: "Page\nweight: [1, 2\n---\n'
+            )
+        self._commit_all()
+        with self.assertRaises(SystemExit) as caught:
+            self._run()
+
+        # the update refuses and hands over to a build, which trips its own
+        # ceiling and leaves the index that is in service alone
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(
+            {key for key in self.fake.documents if key.startswith(f"{live}/")}, before
+        )
+        self.assertEqual(self.fake.indices.aliases["docs"], [live])
+        self.assertEqual(self.fake.indices.meta[live]["last_indexed_commit"], indexed)
+
+    def test_a_commit_that_really_deletes_most_pages_builds_the_index_again(
+        self,
+    ) -> None:
+        # the same share of the index, with the pages gone rather than broken.
+        # A build answers from the whole checkout, so this one goes through.
+        for number in range(20):
+            self._page(f"guides/{number}.md", f"Page {number}")
+        self._commit_all()
+        self._run()
+        first = self._live()
+
+        for number in range(15):
+            os.remove(os.path.join(self.root, "content", "guides", f"{number}.md"))
+        self._commit_all()
+        self._run()
+
+        second = self._live()
+        self.assertNotEqual(second, first)
+        self.assertEqual(
+            {key for key in self.fake.documents if key.startswith(f"{second}/")},
+            {f"{second}//guides/{number}/" for number in range(15, 20)},
+        )
+
+    def test_a_new_page_that_cannot_be_read_removes_nothing(self) -> None:
+        # a page the range adds has no record behind it, so failing to read it
+        # takes nothing out of the index and must not count against the
+        # removal ceiling
+        for number in range(20):
+            self._page(f"guides/{number}.md", f"Page {number}")
+        self._commit_all()
+        self._run()
+        live = self._live()
+        before = {key for key in self.fake.documents if key.startswith(f"{live}/")}
+
+        for number in range(3):
+            self._write(
+                f"content/guides/new-{number}.md",
+                '---\ntitle: "New\nweight: [1, 2\n---\n',
+            )
+        self._commit_all()
+        self._run()
+
+        self.assertEqual(
+            {key for key in self.fake.documents if key.startswith(f"{live}/")}, before
+        )
+        self.assertEqual(self.fake.indices.aliases["docs"], [live])
+        self.assertEqual(
+            self.fake.indices.meta[live]["last_indexed_commit"], self._head()
+        )
+
+    def test_two_files_on_one_uri_are_one_removal(self) -> None:
+        # content/foo.md and content/foo/index.md both render /foo/, so
+        # deleting both takes one record out, not two. Counting files would
+        # trip the ceiling and rebuild the whole index for one page.
+        for number in range(15):
+            self._page(f"guides/{number}.md", f"Page {number}")
+        self._page("foo.md", "Leaf")
+        self._page("foo/index.md", "Section")
+        self._commit_all()
+        self._run()
+        live = self._live()
+
+        os.remove(os.path.join(self.root, "content", "foo.md"))
+        os.remove(os.path.join(self.root, "content", "foo", "index.md"))
+        self._commit_all()
+        self._run()
+
+        # applied in place, so the alias never moved
+        self.assertEqual(self.fake.indices.aliases["docs"], [live])
+        self.assertNotIn(f"{live}//foo/", self.fake.documents)
+        self.assertEqual(
+            len({key for key in self.fake.documents if key.startswith(f"{live}/")}), 15
         )
 
 

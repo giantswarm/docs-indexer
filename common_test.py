@@ -7,6 +7,7 @@ from common import (
     html2text,
     prune_incomplete_indices,
     switch_alias,
+    too_many_removed,
     too_many_skipped,
 )
 from fakes import FakeIndices, fake_client
@@ -183,6 +184,23 @@ class TestTooManySkipped(unittest.TestCase):
 
     def test_every_page_skipped(self) -> None:
         self.assertTrue(too_many_skipped(3, 3))
+
+
+class TestTooManyRemoved(unittest.TestCase):
+    def test_a_few_records_are_tolerated(self) -> None:
+        self.assertFalse(too_many_removed(10, 1000))
+
+    def test_a_large_share_is_not(self) -> None:
+        self.assertTrue(too_many_removed(200, 1000))
+
+    def test_one_record_is_always_allowed(self) -> None:
+        # one page is never bulk damage, and a small source would otherwise be
+        # wedged by a single broken page
+        self.assertFalse(too_many_removed(1, 1))
+        self.assertFalse(too_many_removed(1, 0))
+
+    def test_two_records_out_of_a_small_index(self) -> None:
+        self.assertTrue(too_many_removed(2, 5))
 
 
 if __name__ == "__main__":
