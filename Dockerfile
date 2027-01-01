@@ -1,4 +1,4 @@
-FROM python:3.15-alpine3.23
+FROM python:3.15-alpine3.25
 
 ENV PYTHON_UNBUFFERED=1
 ENV PYTHONWARNINGS="ignore:Unverified HTTPS request"
